@@ -22,6 +22,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -62,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     private var playJob: Job? = null
     private var channelEpgJob: Job? = null
     private var bouquetEpgJob: Job? = null
+    private var focusedEpgJob: Job? = null
 
     private lateinit var libVLC: LibVLC
     private lateinit var mediaPlayer: MediaPlayer
@@ -73,11 +75,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var recyclerView: RecyclerView
     private lateinit var adapter: ChannelAdapter
 
-    // Fullscreen EPG Table overlay (Red button)
+    // Fullscreen Two-Column EPG Overlay (Red button)
     private lateinit var epgOverlay: LinearLayout
     private lateinit var epgOverlayTitle: TextView
-    private lateinit var epgRecyclerView: RecyclerView
-    private lateinit var epgTableAdapter: EpgTableAdapter
+    private lateinit var epgChannelRecycler: RecyclerView
+    private lateinit var epgChannelAdapter: EpgChannelAdapter
+    private lateinit var epgDetailChannelTitle: TextView
+    private lateinit var epgDetailListContainer: LinearLayout
+    private var focusedEpgIndex: Int = 0
 
     // Bottom OSD Info Bar
     private lateinit var osdPanel: LinearLayout
@@ -212,50 +217,111 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // 2) Fullscreen EPG Table Overlay (Red Button)
+        // 2) Fullscreen Two-Column Vertical EPG Overlay (Red Button)
         epgOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xF20B0F14.toInt())
-            setPadding(dp(24), dp(18), dp(24), dp(18))
+            setBackgroundColor(0xF50B0F14.toInt())
+            setPadding(dp(24), dp(18), dp(24), dp(16))
             visibility = View.GONE
         }
 
         epgOverlayTitle = TextView(this).apply {
             setTextColor(0xFF64B5F6.toInt())
-            textSize = 22f
+            textSize = 21f
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(8), 0, dp(8), dp(12))
+            setPadding(dp(6), 0, dp(6), dp(12))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         epgOverlay.addView(epgOverlayTitle)
 
-        epgTableAdapter = EpgTableAdapter { index ->
-            currentChannelIndex = index
-            epgOverlay.visibility = View.GONE
-            playCurrentChannel()
+        val columnsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
         }
 
-        epgRecyclerView = RecyclerView(this).apply {
+        // Left column: Channels (36% width)
+        epgChannelAdapter = EpgChannelAdapter(
+            onSelect = { index ->
+                currentChannelIndex = index
+                epgOverlay.visibility = View.GONE
+                playCurrentChannel()
+            },
+            onFocus = { index ->
+                focusedEpgIndex = index
+                updateEpgDetailPane(index)
+            }
+        )
+
+        epgChannelRecycler = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
-            adapter = this@MainActivity.epgTableAdapter
+            adapter = this@MainActivity.epgChannelAdapter
             itemAnimator = null
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         }
-        epgOverlay.addView(
-            epgRecyclerView,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
+        columnsRow.addView(
+            epgChannelRecycler,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.36f)
+        )
+
+        // Divider
+        val divider = View(this).apply {
+            setBackgroundColor(0xFF263238.toInt())
+        }
+        columnsRow.addView(
+            divider,
+            LinearLayout.LayoutParams(dp(1), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                setMargins(dp(16), 0, dp(16), 0)
+            }
+        )
+
+        // Right column: Vertical program list for focused channel (64% width)
+        val rightCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        epgDetailChannelTitle = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(4), 0, dp(4), dp(12))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        rightCol.addView(epgDetailChannelTitle)
+
+        val detailScroll = ScrollView(this).apply {
+            isFocusable = false
+        }
+        epgDetailListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        detailScroll.addView(
+            epgDetailListContainer,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
+        )
+        rightCol.addView(
+            detailScroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        columnsRow.addView(
+            rightCol,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.64f)
+        )
+
+        epgOverlay.addView(
+            columnsRow,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
         val epgHint = TextView(this).apply {
-            text = "▲ ▼ Listování stanicemi  |  ◄ ► Změna buketu  |  OK Přepnout na stanici  |  ZPĚT / ČERVENÉ Zavřít"
+            text = "▲ ▼ Výběr stanice  |  ◄ ► Změna buketu  |  OK Přepnout na stanici  |  ZPĚT / ČERVENÉ Zavřít"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 13f
-            setPadding(dp(8), dp(10), dp(8), 0)
+            setPadding(dp(6), dp(10), dp(6), 0)
         }
         epgOverlay.addView(epgHint)
 
@@ -339,6 +405,149 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
     }
 
+    private fun updateEpgDetailPane(index: Int) {
+        val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
+        val channel = bouquet.channels.getOrNull(index) ?: return
+
+        epgDetailChannelTitle.text = "${index + 1}. ${channel.name}"
+        renderEpgDetailList(epgMap[channel.sref])
+
+        // If we have fewer than 5 upcoming items for this channel, fetch detailed EPG on demand
+        val existing = epgMap[channel.sref]
+        if (existing == null || existing.nextList.size < 5) {
+            focusedEpgJob?.cancel()
+            focusedEpgJob = scope.launch {
+                delay(150L)
+                try {
+                    val detail = withContext(Dispatchers.IO) {
+                        EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 7)
+                    }
+                    if (detail.now != null || detail.nextList.isNotEmpty()) {
+                        epgMap[channel.sref] = detail
+                        if (focusedEpgIndex == index && epgOverlay.visibility == View.VISIBLE) {
+                            renderEpgDetailList(detail)
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Non-fatal
+                }
+            }
+        }
+    }
+
+    private fun renderEpgDetailList(chEpg: ChannelEpg?) {
+        epgDetailListContainer.removeAllViews()
+
+        if (chEpg == null || (chEpg.now == null && chEpg.nextList.isEmpty())) {
+            val emptyTv = TextView(this).apply {
+                text = "EPG pro tuto stanici není k dispozici."
+                setTextColor(0xFF90A4AE.toInt())
+                textSize = 16f
+                setPadding(dp(8), dp(12), dp(8), dp(12))
+            }
+            epgDetailListContainer.addView(emptyTv)
+            return
+        }
+
+        val nowEv = chEpg.now
+        if (nowEv != null) {
+            val nowCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    setColor(0xFF162436.toInt())
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), 0xFF1E88E5.toInt())
+                }
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(10)
+                }
+            }
+
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val startStr = timeFmt.format(Date(nowEv.beginSec * 1000L))
+            val endStr = timeFmt.format(Date(nowEv.endSec * 1000L))
+
+            val timeTv = TextView(this).apply {
+                text = "$startStr – $endStr"
+                setTextColor(0xFFFFD54F.toInt())
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+            }
+            val titleTv = TextView(this).apply {
+                text = nowEv.title
+                setTextColor(Color.WHITE)
+                textSize = 17f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(14), 0, 0, 0)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            topRow.addView(timeTv)
+            topRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            nowCard.addView(topRow)
+
+            val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = nowEv.progress
+            }
+            nowCard.addView(
+                bar,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(5)).apply {
+                    topMargin = dp(8)
+                }
+            )
+            epgDetailListContainer.addView(nowCard)
+        }
+
+        chEpg.nextList.take(7).forEachIndexed { idx, ev ->
+            val rowBgColor = if (idx % 2 == 0) 0xFF121821.toInt() else 0xFF0E131B.toInt()
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply {
+                    setColor(rowBgColor)
+                    cornerRadius = dp(6).toFloat()
+                }
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(6)
+                }
+            }
+
+            val startStr = timeFmt.format(Date(ev.beginSec * 1000L))
+            val endStr = timeFmt.format(Date(ev.endSec * 1000L))
+
+            val timeTv = TextView(this).apply {
+                text = "$startStr – $endStr"
+                setTextColor(0xFF90CAF9.toInt())
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+            }
+            val titleTv = TextView(this).apply {
+                text = ev.title
+                setTextColor(0xFFE0E6ED.toInt())
+                textSize = 16f
+                setPadding(dp(14), 0, 0, 0)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+            row.addView(timeTv)
+            row.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            epgDetailListContainer.addView(row)
+        }
+    }
+
     private fun initVlc() {
         val args = arrayListOf(
             "--network-caching=1500",
@@ -406,21 +615,22 @@ class MainActivity : AppCompatActivity() {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         bouquetEpgJob?.cancel()
         bouquetEpgJob = scope.launch {
-            // 1. Instant load from SSD disk cache
             val cached = withContext(Dispatchers.IO) {
-                EnigmaApi.loadEpgCache(filesDir, satIp, bouquet.sref, maxNext = 5)
+                EnigmaApi.loadEpgCache(filesDir, satIp, bouquet.sref, maxNext = 7)
             }
             if (cached.isNotEmpty()) {
                 epgMap = cached.toMutableMap()
                 adapter.updateEpgOnly(epgMap)
-                epgTableAdapter.updateEpgOnly(epgMap)
+                epgChannelAdapter.updateEpgOnly(epgMap)
                 updateOsdText()
+                if (epgOverlay.visibility == View.VISIBLE) {
+                    updateEpgDetailPane(focusedEpgIndex)
+                }
             }
 
-            // 2. Refresh from satellite in background and save to SSD cache
             try {
                 val fresh = withContext(Dispatchers.IO) {
-                    val data = EnigmaApi.fetchMultiEpg(satIp, bouquet.sref, maxNext = 5)
+                    val data = EnigmaApi.fetchMultiEpg(satIp, bouquet.sref, maxNext = 7)
                     if (data.isNotEmpty()) {
                         EnigmaApi.saveEpgCache(filesDir, satIp, bouquet.sref, data)
                     }
@@ -429,8 +639,11 @@ class MainActivity : AppCompatActivity() {
                 if (fresh.isNotEmpty()) {
                     epgMap = fresh.toMutableMap()
                     adapter.updateEpgOnly(epgMap)
-                    epgTableAdapter.updateEpgOnly(epgMap)
+                    epgChannelAdapter.updateEpgOnly(epgMap)
                     updateOsdText()
+                    if (epgOverlay.visibility == View.VISIBLE) {
+                        updateEpgDetailPane(focusedEpgIndex)
+                    }
                 }
             } catch (_: Exception) {
                 // Non-fatal
@@ -443,12 +656,12 @@ class MainActivity : AppCompatActivity() {
         channelEpgJob = scope.launch {
             try {
                 val detailEpg = withContext(Dispatchers.IO) {
-                    EnigmaApi.fetchChannelEpg(satIp, channelRef, maxNext = 5)
+                    EnigmaApi.fetchChannelEpg(satIp, channelRef, maxNext = 7)
                 }
                 if (detailEpg.now != null || detailEpg.nextList.isNotEmpty()) {
                     epgMap[channelRef] = detailEpg
                     adapter.updateEpgOnly(epgMap)
-                    epgTableAdapter.updateEpgOnly(epgMap)
+                    epgChannelAdapter.updateEpgOnly(epgMap)
                     updateOsdText()
                 }
             } catch (_: Exception) {
@@ -462,7 +675,7 @@ class MainActivity : AppCompatActivity() {
         bouquetTitle.text = "◄ ${bouquet.name} (${bouquet.channels.size}) ►"
         epgOverlayTitle.text = "EPG PŘEHLED: ◄ ${bouquet.name} ►"
         adapter.setChannels(bouquet.channels, epgMap, currentChannelIndex)
-        epgTableAdapter.setChannels(bouquet.channels, epgMap, currentChannelIndex)
+        epgChannelAdapter.setChannels(bouquet.channels, epgMap, currentChannelIndex)
     }
 
     private fun playCurrentChannel() {
@@ -475,7 +688,7 @@ class MainActivity : AppCompatActivity() {
             .apply()
 
         adapter.setActiveIndex(currentChannelIndex)
-        epgTableAdapter.setActiveIndex(currentChannelIndex)
+        epgChannelAdapter.setActiveIndex(currentChannelIndex)
         showOsd()
         refreshCurrentChannelEpg(channel.sref)
 
@@ -522,10 +735,12 @@ class MainActivity : AppCompatActivity() {
         if (bouquets.isEmpty()) return
         currentBouquetIndex = (currentBouquetIndex + delta + bouquets.size) % bouquets.size
         currentChannelIndex = 0
+        focusedEpgIndex = 0
         epgMap = mutableMapOf()
         refreshBouquetUi()
         if (forEpgOverlay) {
-            focusInRecycler(epgRecyclerView, 0)
+            focusInRecycler(epgChannelRecycler, 0)
+            updateEpgDetailPane(0)
         } else {
             focusInRecycler(recyclerView, 0)
         }
@@ -552,8 +767,10 @@ class MainActivity : AppCompatActivity() {
         osdPanel.visibility = View.GONE
         channelPanel.visibility = View.GONE
         epgOverlay.visibility = View.VISIBLE
-        epgTableAdapter.setActiveIndex(currentChannelIndex)
-        focusInRecycler(epgRecyclerView, currentChannelIndex)
+        focusedEpgIndex = currentChannelIndex
+        epgChannelAdapter.setActiveIndex(currentChannelIndex)
+        focusInRecycler(epgChannelRecycler, currentChannelIndex)
+        updateEpgDetailPane(currentChannelIndex)
         loadBouquetEpgFromCacheAndNetwork()
     }
 
@@ -678,7 +895,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // Settings dialog: MENU, SETTINGS, or YELLOW button
         if (keyCode == KeyEvent.KEYCODE_MENU ||
             keyCode == KeyEvent.KEYCODE_SETTINGS ||
             keyCode == KeyEvent.KEYCODE_PROG_YELLOW
@@ -687,7 +903,6 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        // Red button (or GUIDE): Toggle fullscreen EPG overview (5 upcoming shows)
         if (keyCode == KeyEvent.KEYCODE_PROG_RED || keyCode == KeyEvent.KEYCODE_GUIDE) {
             if (epgOverlay.visibility == View.VISIBLE) {
                 epgOverlay.visibility = View.GONE
@@ -697,7 +912,6 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        // If EPG Overview is open
         if (epgOverlay.visibility == View.VISIBLE) {
             return when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
@@ -716,7 +930,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // If Left Channel List is open
         if (channelPanel.visibility == View.VISIBLE) {
             return when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
@@ -735,9 +948,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Fullscreen playback controls
         return when (keyCode) {
-            // OK / INFO: Show only bottom OSD bar (current + 3 upcoming)
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_INFO -> {
                 if (osdPanel.visibility == View.VISIBLE) {
                     osdPanel.visibility = View.GONE
@@ -749,17 +960,14 @@ class MainActivity : AppCompatActivity() {
                 }
                 true
             }
-            // UP / DOWN: Open side channel list
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
                 openChannelList()
                 true
             }
-            // LEFT: Switch 1 channel UP in list (without side list)
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_CHANNEL_UP -> {
                 switchChannel(-1)
                 true
             }
-            // RIGHT: Switch 1 channel DOWN in list (without side list)
             KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
                 switchChannel(1)
                 true
@@ -798,7 +1006,7 @@ class MainActivity : AppCompatActivity() {
         libVLC.release()
     }
 
-    // Side Channel List Adapter (stable IDs + payload updates prevent focus jumping to item 1)
+    // Side Channel List Adapter
     private inner class ChannelAdapter(
         private val onSelect: (Int) -> Unit
     ) : RecyclerView.Adapter<ChannelAdapter.VH>() {
@@ -932,10 +1140,11 @@ class MainActivity : AppCompatActivity() {
         override fun getItemCount(): Int = items.size
     }
 
-    // Fullscreen EPG Table Adapter (Channel + Now + 5 upcoming shows)
-    private inner class EpgTableAdapter(
-        private val onSelect: (Int) -> Unit
-    ) : RecyclerView.Adapter<EpgTableAdapter.VH>() {
+    // Left-Column Channel Adapter for Two-Column EPG Overview
+    private inner class EpgChannelAdapter(
+        private val onSelect: (Int) -> Unit,
+        private val onFocus: (Int) -> Unit
+    ) : RecyclerView.Adapter<EpgChannelAdapter.VH>() {
 
         private var items: List<Channel> = emptyList()
         private var epg: Map<String, ChannelEpg> = emptyMap()
@@ -969,83 +1178,72 @@ class MainActivity : AppCompatActivity() {
         }
 
         inner class VH(
-            val row: LinearLayout,
-            val chName: TextView,
-            val nowText: TextView,
-            val nextText: TextView
-        ) : RecyclerView.ViewHolder(row)
+            val container: LinearLayout,
+            val title: TextView,
+            val bar: ProgressBar
+        ) : RecyclerView.ViewHolder(container)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val focusedBg = GradientDrawable().apply {
                 setColor(0xFF1565C0.toInt())
-                cornerRadius = dp(8).toFloat()
+                cornerRadius = dp(7).toFloat()
             }
             val normalBg = GradientDrawable().apply {
-                setColor(0xFF141B24.toInt())
-                cornerRadius = dp(8).toFloat()
+                setColor(0xFF121821.toInt())
+                cornerRadius = dp(7).toFloat()
             }
             val selector = StateListDrawable().apply {
                 addState(intArrayOf(android.R.attr.state_focused), focusedBg)
                 addState(intArrayOf(), normalBg)
             }
 
-            val row = LinearLayout(parent.context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+            val box = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.VERTICAL
                 background = selector
                 isFocusable = true
                 isFocusableInTouchMode = true
-                setPadding(dp(14), dp(10), dp(14), dp(10))
+                setPadding(dp(12), dp(9), dp(12), dp(9))
                 layoutParams = RecyclerView.LayoutParams(
                     RecyclerView.LayoutParams.MATCH_PARENT,
                     RecyclerView.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    bottomMargin = dp(6)
+                    bottomMargin = dp(5)
                 }
             }
 
-            val chName = TextView(parent.context).apply {
+            val title = TextView(parent.context).apply {
                 setTextColor(Color.WHITE)
                 textSize = 16f
-                setTypeface(null, Typeface.BOLD)
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            row.addView(chName, LinearLayout.LayoutParams(dp(200), LinearLayout.LayoutParams.WRAP_CONTENT))
-
-            val programsCol = LinearLayout(parent.context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), 0, 0, 0)
-            }
-
-            val nowText = TextView(parent.context).apply {
-                setTextColor(0xFFFFD54F.toInt())
-                textSize = 15f
                 setTypeface(null, Typeface.BOLD)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
-            val nextText = TextView(parent.context).apply {
-                setTextColor(0xFFCFD8DC.toInt())
-                textSize = 13f
-                setPadding(0, dp(3), 0, 0)
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
+            val bar = ProgressBar(parent.context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
             }
 
-            programsCol.addView(nowText)
-            programsCol.addView(nextText)
-            row.addView(programsCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            box.addView(title)
+            box.addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                topMargin = dp(4)
+            })
 
-            return VH(row, chName, nowText, nextText)
+            return VH(box, title, bar)
         }
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             bindContent(holder, position)
-            holder.row.setOnClickListener {
+            holder.container.setOnClickListener {
                 val pos = holder.bindingAdapterPosition
                 if (pos != RecyclerView.NO_POSITION) {
                     onSelect(pos)
+                }
+            }
+            holder.container.setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos != RecyclerView.NO_POSITION) {
+                        onFocus(pos)
+                    }
                 }
             }
         }
@@ -1061,26 +1259,14 @@ class MainActivity : AppCompatActivity() {
         private fun bindContent(holder: VH, position: Int) {
             val ch = items[position]
             val prefix = if (position == playingIndex) "▶ " else ""
-            holder.chName.text = "$prefix${position + 1}. ${ch.name}"
+            holder.title.text = "$prefix${position + 1}. ${ch.name}"
 
-            val chEpg = epg[ch.sref]
-            val nowEv = chEpg?.now
+            val nowEv = epg[ch.sref]?.now
             if (nowEv != null) {
-                val s = timeFmt.format(Date(nowEv.beginSec * 1000L))
-                val e = timeFmt.format(Date(nowEv.endSec * 1000L))
-                holder.nowText.text = "NYNÍ ($s–$e): ${nowEv.title}"
+                holder.bar.progress = nowEv.progress
+                holder.bar.visibility = View.VISIBLE
             } else {
-                holder.nowText.text = "EPG není k dispozici"
-            }
-
-            val nextList = chEpg?.nextList.orEmpty().take(5)
-            if (nextList.isNotEmpty()) {
-                holder.nextText.text = nextList.joinToString("  |  ") { ev ->
-                    "${timeFmt.format(Date(ev.beginSec * 1000L))} ${ev.title}"
-                }
-                holder.nextText.visibility = View.VISIBLE
-            } else {
-                holder.nextText.visibility = View.GONE
+                holder.bar.visibility = View.GONE
             }
         }
 

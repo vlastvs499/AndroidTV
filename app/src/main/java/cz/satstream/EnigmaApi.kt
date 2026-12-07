@@ -93,7 +93,7 @@ object EnigmaApi {
         return result
     }
 
-    fun fetchMultiEpg(ip: String, bouquetRef: String, maxNext: Int = 5): Map<String, ChannelEpg> {
+    fun fetchMultiEpg(ip: String, bouquetRef: String, maxNext: Int = 7): Map<String, ChannelEpg> {
         val encodedRef = URLEncoder.encode(bouquetRef, "UTF-8")
         val body = try {
             httpGet("http://$ip/api/epgmulti?bRef=$encodedRef", readTimeoutMs = 15000)
@@ -103,7 +103,7 @@ object EnigmaApi {
         return parseEventsJson(body, maxNext)
     }
 
-    fun fetchChannelEpg(ip: String, channelRef: String, maxNext: Int = 5): ChannelEpg {
+    fun fetchChannelEpg(ip: String, channelRef: String, maxNext: Int = 7): ChannelEpg {
         val encodedRef = URLEncoder.encode(channelRef, "UTF-8")
         val body = httpGet("http://$ip/api/epgservice?sRef=$encodedRef", readTimeoutMs = 8000)
         val root = JSONObject(body)
@@ -200,7 +200,7 @@ object EnigmaApi {
         }
     }
 
-    fun loadEpgCache(cacheDir: File, ip: String, bouquetRef: String, maxNext: Int = 5): Map<String, ChannelEpg> {
+    fun loadEpgCache(cacheDir: File, ip: String, bouquetRef: String, maxNext: Int = 7): Map<String, ChannelEpg> {
         return try {
             val f = File(cacheDir, "epg_${ip.hashCode()}_${bouquetRef.hashCode()}.json")
             if (!f.exists()) return emptyMap()
