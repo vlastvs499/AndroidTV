@@ -1,6 +1,8 @@
 package cz.satstream
 
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -24,9 +26,13 @@ data class EpgEvent(
 ) {
     val endSec: Long get() = beginSec + durationSec
     val progress: Int
-        get() = if (durationSec > 0) {
-            (((nowSec - beginSec) * 100L) / durationSec).toInt().coerceIn(0, 100)
-        } else 0
+        get() {
+            val current = System.currentTimeMillis() / 1000L
+            val refNow = if (current > beginSec) current else nowSec
+            return if (durationSec > 0) {
+                (((refNow - beginSec) * 100L) / durationSec).toInt().coerceIn(0, 100)
+            } else 0
+        }
 }
 
 data class ChannelEpg(
@@ -36,11 +42,11 @@ data class ChannelEpg(
 
 object EnigmaApi {
 
-    private fun httpGet(urlStr: String): String {
+    private fun httpGet(urlStr: String, readTimeoutMs: Int = 10000): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 5000
-            readTimeout = 7000
+            readTimeout = readTimeoutMs
         }
         try {
             if (conn.responseCode != 200) {
@@ -54,7 +60,7 @@ object EnigmaApi {
 
     fun zap(ip: String, channelRef: String) {
         val encodedRef = URLEncoder.encode(channelRef, "UTF-8")
-        httpGet("http://$ip/api/zap?sRef=$encodedRef")
+        httpGet("http://$ip/api/zap?sRef=$encodedRef", readTimeoutMs = 5000)
     }
 
     fun fetchBouquets(ip: String): List<Bouquet> {
@@ -74,7 +80,6 @@ object EnigmaApi {
                 val cObj = sub.getJSONObject(j)
                 val cName = cObj.optString("servicename", "").trim()
                 val cRef = cObj.optString("servicereference", "").trim()
-                // Filter out Enigma2 markers and invalid entries
                 if (cName.isNotEmpty() && cRef.isNotEmpty() &&
                     !cRef.startsWith("1:64:") && !cRef.startsWith("1:320:")
                 ) {
@@ -88,42 +93,19 @@ object EnigmaApi {
         return result
     }
 
-    fun fetchEpg(ip: String, bouquetRef: String): Map<String, ChannelEpg> {
+    fun fetchMultiEpg(ip: String, bouquetRef: String, maxNext: Int = 5): Map<String, ChannelEpg> {
         val encodedRef = URLEncoder.encode(bouquetRef, "UTF-8")
-        val body = httpGet("http://$ip/api/epgnownext?bRef=$encodedRef")
-        val root = JSONObject(body)
-        val events = root.optJSONArray("events") ?: return emptyMap()
-
-        val grouped = mutableMapOf<String, MutableList<EpgEvent>>()
-        val fallbackNow = System.currentTimeMillis() / 1000L
-
-        for (i in 0 until events.length()) {
-            val eObj = events.getJSONObject(i)
-            val sref = eObj.optString("sref", "").trim()
-            val title = eObj.optString("title", "").trim()
-            if (sref.isEmpty() || title.isEmpty()) continue
-
-            val ev = EpgEvent(
-                title = title,
-                beginSec = eObj.optLong("begin_timestamp", 0L),
-                durationSec = eObj.optLong("duration_sec", 0L),
-                nowSec = eObj.optLong("now_timestamp", fallbackNow)
-            )
-            grouped.getOrPut(sref) { mutableListOf() }.add(ev)
+        val body = try {
+            httpGet("http://$ip/api/epgmulti?bRef=$encodedRef", readTimeoutMs = 15000)
+        } catch (_: Exception) {
+            httpGet("http://$ip/api/epgnownext?bRef=$encodedRef", readTimeoutMs = 10000)
         }
-
-        val map = mutableMapOf<String, ChannelEpg>()
-        for ((sref, list) in grouped) {
-            val nowEv = list.getOrNull(0)
-            val nextList = list.drop(1).take(3)
-            map[sref] = ChannelEpg(now = nowEv, nextList = nextList)
-        }
-        return map
+        return parseEventsJson(body, maxNext)
     }
 
-    fun fetchChannelEpg(ip: String, channelRef: String, maxNext: Int = 3): ChannelEpg {
+    fun fetchChannelEpg(ip: String, channelRef: String, maxNext: Int = 5): ChannelEpg {
         val encodedRef = URLEncoder.encode(channelRef, "UTF-8")
-        val body = httpGet("http://$ip/api/epgservice?sRef=$encodedRef")
+        val body = httpGet("http://$ip/api/epgservice?sRef=$encodedRef", readTimeoutMs = 8000)
         val root = JSONObject(body)
         val events = root.optJSONArray("events") ?: return ChannelEpg()
 
@@ -155,6 +137,104 @@ object EnigmaApi {
         val nowEv = upcoming.firstOrNull()
         val nextEvs = if (upcoming.size > 1) upcoming.drop(1).take(maxNext) else emptyList()
         return ChannelEpg(now = nowEv, nextList = nextEvs)
+    }
+
+    private fun parseEventsJson(body: String, maxNext: Int): Map<String, ChannelEpg> {
+        val root = JSONObject(body)
+        val events = root.optJSONArray("events") ?: return emptyMap()
+
+        val grouped = mutableMapOf<String, MutableList<EpgEvent>>()
+        val fallbackNow = System.currentTimeMillis() / 1000L
+
+        for (i in 0 until events.length()) {
+            val eObj = events.getJSONObject(i)
+            val sref = eObj.optString("sref", "").trim()
+            val title = eObj.optString("title", "").trim()
+            if (sref.isEmpty() || title.isEmpty()) continue
+
+            val beginSec = eObj.optLong("begin_timestamp", 0L)
+            val durationSec = eObj.optLong("duration_sec", 0L)
+            val nowSec = eObj.optLong("now_timestamp", fallbackNow)
+
+            if (beginSec + durationSec > nowSec) {
+                grouped.getOrPut(sref) { mutableListOf() }.add(
+                    EpgEvent(title, beginSec, durationSec, nowSec)
+                )
+            }
+        }
+
+        val map = mutableMapOf<String, ChannelEpg>()
+        for ((sref, list) in grouped) {
+            list.sortBy { it.beginSec }
+            val nowEv = list.firstOrNull()
+            val nextList = if (list.size > 1) list.drop(1).take(maxNext) else emptyList()
+            map[sref] = ChannelEpg(now = nowEv, nextList = nextList)
+        }
+        return map
+    }
+
+    fun saveEpgCache(cacheDir: File, ip: String, bouquetRef: String, epgMap: Map<String, ChannelEpg>) {
+        try {
+            val root = JSONObject()
+            root.put("savedAt", System.currentTimeMillis())
+            val channelsObj = JSONObject()
+            for ((sref, chEpg) in epgMap) {
+                val arr = JSONArray()
+                val all = mutableListOf<EpgEvent>()
+                if (chEpg.now != null) all.add(chEpg.now)
+                all.addAll(chEpg.nextList)
+                for (ev in all) {
+                    val o = JSONObject()
+                    o.put("t", ev.title)
+                    o.put("b", ev.beginSec)
+                    o.put("d", ev.durationSec)
+                    arr.put(o)
+                }
+                channelsObj.put(sref, arr)
+            }
+            root.put("data", channelsObj)
+            val f = File(cacheDir, "epg_${ip.hashCode()}_${bouquetRef.hashCode()}.json")
+            f.writeText(root.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {
+            // Cache write error is non-fatal
+        }
+    }
+
+    fun loadEpgCache(cacheDir: File, ip: String, bouquetRef: String, maxNext: Int = 5): Map<String, ChannelEpg> {
+        return try {
+            val f = File(cacheDir, "epg_${ip.hashCode()}_${bouquetRef.hashCode()}.json")
+            if (!f.exists()) return emptyMap()
+            val root = JSONObject(f.readText(Charsets.UTF_8))
+            val data = root.optJSONObject("data") ?: return emptyMap()
+            val nowSec = System.currentTimeMillis() / 1000L
+            val result = mutableMapOf<String, ChannelEpg>()
+
+            val keys = data.keys()
+            while (keys.hasNext()) {
+                val sref = keys.next()
+                val arr = data.optJSONArray(sref) ?: continue
+                val upcoming = mutableListOf<EpgEvent>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val b = o.optLong("b", 0L)
+                    val d = o.optLong("d", 0L)
+                    val t = o.optString("t", "")
+                    if (t.isNotEmpty() && b + d > nowSec) {
+                        upcoming.add(EpgEvent(t, b, d, nowSec))
+                    }
+                }
+                upcoming.sortBy { it.beginSec }
+                if (upcoming.isNotEmpty()) {
+                    result[sref] = ChannelEpg(
+                        now = upcoming.firstOrNull(),
+                        nextList = if (upcoming.size > 1) upcoming.drop(1).take(maxNext) else emptyList()
+                    )
+                }
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
     }
 
     fun streamUrl(ip: String, channelRef: String): String {

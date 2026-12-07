@@ -61,16 +61,25 @@ class MainActivity : AppCompatActivity() {
 
     private var playJob: Job? = null
     private var channelEpgJob: Job? = null
+    private var bouquetEpgJob: Job? = null
 
     private lateinit var libVLC: LibVLC
     private lateinit var mediaPlayer: MediaPlayer
     private lateinit var videoLayout: VLCVideoLayout
 
+    // Left Channel List overlay
     private lateinit var channelPanel: LinearLayout
     private lateinit var bouquetTitle: TextView
     private lateinit var recyclerView: RecyclerView
     private lateinit var adapter: ChannelAdapter
 
+    // Fullscreen EPG Table overlay (Red button)
+    private lateinit var epgOverlay: LinearLayout
+    private lateinit var epgOverlayTitle: TextView
+    private lateinit var epgRecyclerView: RecyclerView
+    private lateinit var epgTableAdapter: EpgTableAdapter
+
+    // Bottom OSD Info Bar
     private lateinit var osdPanel: LinearLayout
     private lateinit var osdChannelName: TextView
     private lateinit var osdNowTitle: TextView
@@ -130,7 +139,7 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // Center status text (loading / errors)
+        // Center status text
         statusText = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 20f
@@ -147,7 +156,7 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // Left Channel List overlay
+        // 1) Left Channel List overlay
         channelPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xE610141A.toInt())
@@ -167,13 +176,14 @@ class MainActivity : AppCompatActivity() {
 
         adapter = ChannelAdapter { index ->
             currentChannelIndex = index
-            playCurrentChannel()
             channelPanel.visibility = View.GONE
+            playCurrentChannel()
         }
 
         recyclerView = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
             adapter = this@MainActivity.adapter
+            itemAnimator = null
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         }
         channelPanel.addView(
@@ -186,7 +196,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         val hintText = TextView(this).apply {
-            text = "◄ ► Buket   |   OK Přehrát   |   MENU Nastavení"
+            text = "◄ ► Buket  |  OK Přehrát  |  ČERVENÉ EPG  |  MENU/ŽLUTÉ IP"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 12f
             setPadding(dp(8), dp(8), dp(8), 0)
@@ -196,13 +206,68 @@ class MainActivity : AppCompatActivity() {
         root.addView(
             channelPanel,
             FrameLayout.LayoutParams(
-                dp(420),
+                dp(440),
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.START
             )
         )
 
-        // Bottom OSD Info Bar
+        // 2) Fullscreen EPG Table Overlay (Red Button)
+        epgOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xF20B0F14.toInt())
+            setPadding(dp(24), dp(18), dp(24), dp(18))
+            visibility = View.GONE
+        }
+
+        epgOverlayTitle = TextView(this).apply {
+            setTextColor(0xFF64B5F6.toInt())
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), dp(12))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        epgOverlay.addView(epgOverlayTitle)
+
+        epgTableAdapter = EpgTableAdapter { index ->
+            currentChannelIndex = index
+            epgOverlay.visibility = View.GONE
+            playCurrentChannel()
+        }
+
+        epgRecyclerView = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = this@MainActivity.epgTableAdapter
+            itemAnimator = null
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        epgOverlay.addView(
+            epgRecyclerView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+
+        val epgHint = TextView(this).apply {
+            text = "▲ ▼ Listování stanicemi  |  ◄ ► Změna buketu  |  OK Přepnout na stanici  |  ZPĚT / ČERVENÉ Zavřít"
+            setTextColor(0xFF90A4AE.toInt())
+            textSize = 13f
+            setPadding(dp(8), dp(10), dp(8), 0)
+        }
+        epgOverlay.addView(epgHint)
+
+        root.addView(
+            epgOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // 3) Bottom OSD Info Bar (OK button)
         osdPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -317,7 +382,7 @@ class MainActivity : AppCompatActivity() {
                     EnigmaApi.fetchBouquets(satIp)
                 }
                 if (loaded.isEmpty()) {
-                    showStatus("Nenalezeny žádné kanály na $satIp (MENU = nastavení)")
+                    showStatus("Nenalezeny žádné kanály na $satIp (MENU / ŽLUTÉ = nastavení IP)")
                     return@launch
                 }
                 bouquets = loaded
@@ -328,33 +393,45 @@ class MainActivity : AppCompatActivity() {
                 currentChannelIndex = prefs.getInt(KEY_CHANNEL, 0).coerceIn(0, chList.lastIndex)
 
                 showStatus(null)
+                loadBouquetEpgFromCacheAndNetwork()
                 refreshBouquetUi()
                 playCurrentChannel()
-                refreshEpg()
             } catch (e: Exception) {
-                showStatus("Chyba připojení k $satIp: ${e.message}\n(Stiskněte MENU pro nastavení)")
+                showStatus("Chyba připojení k $satIp: ${e.message}\n(Stiskněte MENU nebo ŽLUTÉ pro nastavení IP)")
             }
         }
     }
 
-    private fun refreshEpg() {
+    private fun loadBouquetEpgFromCacheAndNetwork() {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
-        scope.launch {
-            try {
-                val loadedEpg = withContext(Dispatchers.IO) {
-                    EnigmaApi.fetchEpg(satIp, bouquet.sref)
-                }
-                // Keep richer per-channel EPG if already loaded for current channel
-                val currentSref = bouquet.channels.getOrNull(currentChannelIndex)?.sref
-                val existingCurrent = if (currentSref != null) epgMap[currentSref] else null
-
-                epgMap = loadedEpg.toMutableMap()
-                if (currentSref != null && existingCurrent != null && existingCurrent.nextList.size > 1) {
-                    epgMap[currentSref] = existingCurrent
-                }
-
-                adapter.updateData(bouquet.channels, epgMap, currentChannelIndex)
+        bouquetEpgJob?.cancel()
+        bouquetEpgJob = scope.launch {
+            // 1. Instant load from SSD disk cache
+            val cached = withContext(Dispatchers.IO) {
+                EnigmaApi.loadEpgCache(filesDir, satIp, bouquet.sref, maxNext = 5)
+            }
+            if (cached.isNotEmpty()) {
+                epgMap = cached.toMutableMap()
+                adapter.updateEpgOnly(epgMap)
+                epgTableAdapter.updateEpgOnly(epgMap)
                 updateOsdText()
+            }
+
+            // 2. Refresh from satellite in background and save to SSD cache
+            try {
+                val fresh = withContext(Dispatchers.IO) {
+                    val data = EnigmaApi.fetchMultiEpg(satIp, bouquet.sref, maxNext = 5)
+                    if (data.isNotEmpty()) {
+                        EnigmaApi.saveEpgCache(filesDir, satIp, bouquet.sref, data)
+                    }
+                    data
+                }
+                if (fresh.isNotEmpty()) {
+                    epgMap = fresh.toMutableMap()
+                    adapter.updateEpgOnly(epgMap)
+                    epgTableAdapter.updateEpgOnly(epgMap)
+                    updateOsdText()
+                }
             } catch (_: Exception) {
                 // Non-fatal
             }
@@ -366,14 +443,12 @@ class MainActivity : AppCompatActivity() {
         channelEpgJob = scope.launch {
             try {
                 val detailEpg = withContext(Dispatchers.IO) {
-                    EnigmaApi.fetchChannelEpg(satIp, channelRef, maxNext = 3)
+                    EnigmaApi.fetchChannelEpg(satIp, channelRef, maxNext = 5)
                 }
                 if (detailEpg.now != null || detailEpg.nextList.isNotEmpty()) {
                     epgMap[channelRef] = detailEpg
-                    val bouquet = bouquets.getOrNull(currentBouquetIndex)
-                    if (bouquet != null) {
-                        adapter.updateData(bouquet.channels, epgMap, currentChannelIndex)
-                    }
+                    adapter.updateEpgOnly(epgMap)
+                    epgTableAdapter.updateEpgOnly(epgMap)
                     updateOsdText()
                 }
             } catch (_: Exception) {
@@ -385,7 +460,9 @@ class MainActivity : AppCompatActivity() {
     private fun refreshBouquetUi() {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         bouquetTitle.text = "◄ ${bouquet.name} (${bouquet.channels.size}) ►"
-        adapter.updateData(bouquet.channels, epgMap, currentChannelIndex)
+        epgOverlayTitle.text = "EPG PŘEHLED: ◄ ${bouquet.name} ►"
+        adapter.setChannels(bouquet.channels, epgMap, currentChannelIndex)
+        epgTableAdapter.setChannels(bouquet.channels, epgMap, currentChannelIndex)
     }
 
     private fun playCurrentChannel() {
@@ -397,7 +474,8 @@ class MainActivity : AppCompatActivity() {
             .putInt(KEY_CHANNEL, currentChannelIndex)
             .apply()
 
-        adapter.updateData(bouquet.channels, epgMap, currentChannelIndex)
+        adapter.setActiveIndex(currentChannelIndex)
+        epgTableAdapter.setActiveIndex(currentChannelIndex)
         showOsd()
         refreshCurrentChannelEpg(channel.sref)
 
@@ -413,7 +491,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     delay(500L)
                 } catch (_: Exception) {
-                    // Proceed to stream attempt even if zap fails
+                    // Proceed even if zap fails
                 }
                 showStatus(null)
             }
@@ -440,14 +518,18 @@ class MainActivity : AppCompatActivity() {
         playCurrentChannel()
     }
 
-    private fun switchBouquet(delta: Int) {
+    private fun switchBouquet(delta: Int, forEpgOverlay: Boolean = false) {
         if (bouquets.isEmpty()) return
         currentBouquetIndex = (currentBouquetIndex + delta + bouquets.size) % bouquets.size
         currentChannelIndex = 0
         epgMap = mutableMapOf()
         refreshBouquetUi()
-        focusChannelInList(0)
-        refreshEpg()
+        if (forEpgOverlay) {
+            focusInRecycler(epgRecyclerView, 0)
+        } else {
+            focusInRecycler(recyclerView, 0)
+        }
+        loadBouquetEpgFromCacheAndNetwork()
     }
 
     private fun openChannelList() {
@@ -456,16 +538,30 @@ class MainActivity : AppCompatActivity() {
             return
         }
         osdPanel.visibility = View.GONE
+        epgOverlay.visibility = View.GONE
         channelPanel.visibility = View.VISIBLE
-        refreshBouquetUi()
-        focusChannelInList(currentChannelIndex)
-        refreshEpg()
+        adapter.setActiveIndex(currentChannelIndex)
+        focusInRecycler(recyclerView, currentChannelIndex)
     }
 
-    private fun focusChannelInList(index: Int) {
-        recyclerView.scrollToPosition(index)
-        recyclerView.post {
-            recyclerView.findViewHolderForAdapterPosition(index)?.itemView?.requestFocus()
+    private fun openEpgOverview() {
+        if (bouquets.isEmpty()) {
+            loadData()
+            return
+        }
+        osdPanel.visibility = View.GONE
+        channelPanel.visibility = View.GONE
+        epgOverlay.visibility = View.VISIBLE
+        epgTableAdapter.setActiveIndex(currentChannelIndex)
+        focusInRecycler(epgRecyclerView, currentChannelIndex)
+        loadBouquetEpgFromCacheAndNetwork()
+    }
+
+    private fun focusInRecycler(rv: RecyclerView, index: Int) {
+        val lm = rv.layoutManager as? LinearLayoutManager
+        lm?.scrollToPositionWithOffset(index, dp(120))
+        rv.post {
+            rv.findViewHolderForAdapterPosition(index)?.itemView?.requestFocus()
         }
     }
 
@@ -519,7 +615,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val ipLabel = TextView(this).apply {
-            text = "IP adresa satelitu:"
+            text = "IP adresa satelitu (porty 80 a 8001 zůstávají stejné):"
             textSize = 15f
         }
         val ipInput = EditText(this).apply {
@@ -567,6 +663,7 @@ class MainActivity : AppCompatActivity() {
                     .apply()
 
                 channelPanel.visibility = View.GONE
+                epgOverlay.visibility = View.GONE
                 if (hwChanged) {
                     reinitVlc()
                 }
@@ -581,19 +678,53 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_MENU) {
+        // Settings dialog: MENU, SETTINGS, or YELLOW button
+        if (keyCode == KeyEvent.KEYCODE_MENU ||
+            keyCode == KeyEvent.KEYCODE_SETTINGS ||
+            keyCode == KeyEvent.KEYCODE_PROG_YELLOW
+        ) {
             showSettingsDialog()
             return true
         }
 
-        if (channelPanel.visibility == View.VISIBLE) {
+        // Red button (or GUIDE): Toggle fullscreen EPG overview (5 upcoming shows)
+        if (keyCode == KeyEvent.KEYCODE_PROG_RED || keyCode == KeyEvent.KEYCODE_GUIDE) {
+            if (epgOverlay.visibility == View.VISIBLE) {
+                epgOverlay.visibility = View.GONE
+            } else {
+                openEpgOverview()
+            }
+            return true
+        }
+
+        // If EPG Overview is open
+        if (epgOverlay.visibility == View.VISIBLE) {
             return when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    switchBouquet(-1)
+                    switchBouquet(-1, forEpgOverlay = true)
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    switchBouquet(1)
+                    switchBouquet(1, forEpgOverlay = true)
+                    true
+                }
+                KeyEvent.KEYCODE_BACK -> {
+                    epgOverlay.visibility = View.GONE
+                    true
+                }
+                else -> super.onKeyDown(keyCode, event)
+            }
+        }
+
+        // If Left Channel List is open
+        if (channelPanel.visibility == View.VISIBLE) {
+            return when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    switchBouquet(-1, forEpgOverlay = false)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    switchBouquet(1, forEpgOverlay = false)
                     true
                 }
                 KeyEvent.KEYCODE_BACK -> {
@@ -604,20 +735,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Fullscreen playback controls
         return when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_LEFT -> {
-                openChannelList()
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
-                switchChannel(1)
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
-                switchChannel(-1)
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_INFO -> {
+            // OK / INFO: Show only bottom OSD bar (current + 3 upcoming)
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_INFO -> {
                 if (osdPanel.visibility == View.VISIBLE) {
                     osdPanel.visibility = View.GONE
                 } else {
@@ -626,6 +747,21 @@ class MainActivity : AppCompatActivity() {
                     if (chRef != null) refreshCurrentChannelEpg(chRef)
                     showOsd()
                 }
+                true
+            }
+            // UP / DOWN: Open side channel list
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                openChannelList()
+                true
+            }
+            // LEFT: Switch 1 channel UP in list (without side list)
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_CHANNEL_UP -> {
+                switchChannel(-1)
+                true
+            }
+            // RIGHT: Switch 1 channel DOWN in list (without side list)
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                switchChannel(1)
                 true
             }
             KeyEvent.KEYCODE_BACK -> {
@@ -662,6 +798,7 @@ class MainActivity : AppCompatActivity() {
         libVLC.release()
     }
 
+    // Side Channel List Adapter (stable IDs + payload updates prevent focus jumping to item 1)
     private inner class ChannelAdapter(
         private val onSelect: (Int) -> Unit
     ) : RecyclerView.Adapter<ChannelAdapter.VH>() {
@@ -670,11 +807,31 @@ class MainActivity : AppCompatActivity() {
         private var epg: Map<String, ChannelEpg> = emptyMap()
         private var playingIndex: Int = -1
 
-        fun updateData(newItems: List<Channel>, newEpg: Map<String, ChannelEpg>, activeIndex: Int) {
+        init {
+            setHasStableIds(true)
+        }
+
+        override fun getItemId(position: Int): Long = items[position].sref.hashCode().toLong()
+
+        fun setChannels(newItems: List<Channel>, newEpg: Map<String, ChannelEpg>, activeIndex: Int) {
             items = newItems
             epg = newEpg
             playingIndex = activeIndex
             notifyDataSetChanged()
+        }
+
+        fun updateEpgOnly(newEpg: Map<String, ChannelEpg>) {
+            epg = newEpg
+            if (items.isNotEmpty()) {
+                notifyItemRangeChanged(0, items.size, "epg")
+            }
+        }
+
+        fun setActiveIndex(activeIndex: Int) {
+            val old = playingIndex
+            playingIndex = activeIndex
+            if (old in items.indices) notifyItemChanged(old, "active")
+            if (playingIndex in items.indices) notifyItemChanged(playingIndex, "active")
         }
 
         inner class VH(
@@ -739,6 +896,24 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onBindViewHolder(holder: VH, position: Int) {
+            bindContent(holder, position)
+            holder.container.setOnClickListener {
+                val pos = holder.bindingAdapterPosition
+                if (pos != RecyclerView.NO_POSITION) {
+                    onSelect(pos)
+                }
+            }
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isEmpty()) {
+                onBindViewHolder(holder, position)
+            } else {
+                bindContent(holder, position)
+            }
+        }
+
+        private fun bindContent(holder: VH, position: Int) {
             val ch = items[position]
             val prefix = if (position == playingIndex) "▶ " else ""
             holder.title.text = "$prefix${position + 1}. ${ch.name}"
@@ -752,12 +927,160 @@ class MainActivity : AppCompatActivity() {
                 holder.epgText.text = ""
                 holder.bar.visibility = View.GONE
             }
+        }
 
-            holder.container.setOnClickListener {
+        override fun getItemCount(): Int = items.size
+    }
+
+    // Fullscreen EPG Table Adapter (Channel + Now + 5 upcoming shows)
+    private inner class EpgTableAdapter(
+        private val onSelect: (Int) -> Unit
+    ) : RecyclerView.Adapter<EpgTableAdapter.VH>() {
+
+        private var items: List<Channel> = emptyList()
+        private var epg: Map<String, ChannelEpg> = emptyMap()
+        private var playingIndex: Int = -1
+
+        init {
+            setHasStableIds(true)
+        }
+
+        override fun getItemId(position: Int): Long = items[position].sref.hashCode().toLong()
+
+        fun setChannels(newItems: List<Channel>, newEpg: Map<String, ChannelEpg>, activeIndex: Int) {
+            items = newItems
+            epg = newEpg
+            playingIndex = activeIndex
+            notifyDataSetChanged()
+        }
+
+        fun updateEpgOnly(newEpg: Map<String, ChannelEpg>) {
+            epg = newEpg
+            if (items.isNotEmpty()) {
+                notifyItemRangeChanged(0, items.size, "epg")
+            }
+        }
+
+        fun setActiveIndex(activeIndex: Int) {
+            val old = playingIndex
+            playingIndex = activeIndex
+            if (old in items.indices) notifyItemChanged(old, "active")
+            if (playingIndex in items.indices) notifyItemChanged(playingIndex, "active")
+        }
+
+        inner class VH(
+            val row: LinearLayout,
+            val chName: TextView,
+            val nowText: TextView,
+            val nextText: TextView
+        ) : RecyclerView.ViewHolder(row)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val focusedBg = GradientDrawable().apply {
+                setColor(0xFF1565C0.toInt())
+                cornerRadius = dp(8).toFloat()
+            }
+            val normalBg = GradientDrawable().apply {
+                setColor(0xFF141B24.toInt())
+                cornerRadius = dp(8).toFloat()
+            }
+            val selector = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), focusedBg)
+                addState(intArrayOf(), normalBg)
+            }
+
+            val row = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = selector
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = RecyclerView.LayoutParams(
+                    RecyclerView.LayoutParams.MATCH_PARENT,
+                    RecyclerView.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(6)
+                }
+            }
+
+            val chName = TextView(parent.context).apply {
+                setTextColor(Color.WHITE)
+                textSize = 16f
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            row.addView(chName, LinearLayout.LayoutParams(dp(200), LinearLayout.LayoutParams.WRAP_CONTENT))
+
+            val programsCol = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), 0, 0, 0)
+            }
+
+            val nowText = TextView(parent.context).apply {
+                setTextColor(0xFFFFD54F.toInt())
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val nextText = TextView(parent.context).apply {
+                setTextColor(0xFFCFD8DC.toInt())
+                textSize = 13f
+                setPadding(0, dp(3), 0, 0)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+            programsCol.addView(nowText)
+            programsCol.addView(nextText)
+            row.addView(programsCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+            return VH(row, chName, nowText, nextText)
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            bindContent(holder, position)
+            holder.row.setOnClickListener {
                 val pos = holder.bindingAdapterPosition
                 if (pos != RecyclerView.NO_POSITION) {
                     onSelect(pos)
                 }
+            }
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isEmpty()) {
+                onBindViewHolder(holder, position)
+            } else {
+                bindContent(holder, position)
+            }
+        }
+
+        private fun bindContent(holder: VH, position: Int) {
+            val ch = items[position]
+            val prefix = if (position == playingIndex) "▶ " else ""
+            holder.chName.text = "$prefix${position + 1}. ${ch.name}"
+
+            val chEpg = epg[ch.sref]
+            val nowEv = chEpg?.now
+            if (nowEv != null) {
+                val s = timeFmt.format(Date(nowEv.beginSec * 1000L))
+                val e = timeFmt.format(Date(nowEv.endSec * 1000L))
+                holder.nowText.text = "NYNÍ ($s–$e): ${nowEv.title}"
+            } else {
+                holder.nowText.text = "EPG není k dispozici"
+            }
+
+            val nextList = chEpg?.nextList.orEmpty().take(5)
+            if (nextList.isNotEmpty()) {
+                holder.nextText.text = nextList.joinToString("  |  ") { ev ->
+                    "${timeFmt.format(Date(ev.beginSec * 1000L))} ${ev.title}"
+                }
+                holder.nextText.visibility = View.VISIBLE
+            } else {
+                holder.nextText.visibility = View.GONE
             }
         }
 
