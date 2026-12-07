@@ -17,6 +17,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -28,8 +29,10 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.videolan.libvlc.LibVLC
@@ -47,12 +50,17 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_IP = "sat_ip"
         private const val KEY_BOUQUET = "last_bouquet"
         private const val KEY_CHANNEL = "last_channel"
+        private const val KEY_ZAP = "use_zap"
+        private const val KEY_HW_DEC = "use_hw_decoder"
         private const val DEFAULT_IP = "192.168.1.130"
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val uiHandler = Handler(Looper.getMainLooper())
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+
+    private var playJob: Job? = null
+    private var channelEpgJob: Job? = null
 
     private lateinit var libVLC: LibVLC
     private lateinit var mediaPlayer: MediaPlayer
@@ -68,15 +76,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var osdNowTitle: TextView
     private lateinit var osdNowTime: TextView
     private lateinit var osdProgress: ProgressBar
-    private lateinit var osdNextTitle: TextView
+    private lateinit var osdNextList: TextView
 
     private lateinit var statusText: TextView
 
     private var satIp: String = DEFAULT_IP
+    private var useZap: Boolean = true
+    private var useHwDecoder: Boolean = false
     private var bouquets: List<Bouquet> = emptyList()
     private var currentBouquetIndex: Int = 0
     private var currentChannelIndex: Int = 0
-    private var epgMap: Map<String, ChannelEpg> = emptyMap()
+    private var epgMap: MutableMap<String, ChannelEpg> = mutableMapOf()
     private var lastBackPressTime: Long = 0L
 
     private val hideOsdRunnable = Runnable {
@@ -89,6 +99,8 @@ class MainActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         satIp = prefs.getString(KEY_IP, DEFAULT_IP) ?: DEFAULT_IP
+        useZap = prefs.getBoolean(KEY_ZAP, true)
+        useHwDecoder = prefs.getBoolean(KEY_HW_DEC, false)
 
         buildUi()
         initVlc()
@@ -174,7 +186,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         val hintText = TextView(this).apply {
-            text = "◄ ► Buket   |   OK Přehrát   |   MENU Nastavit IP"
+            text = "◄ ► Buket   |   OK Přehrát   |   MENU Nastavení"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 12f
             setPadding(dp(8), dp(8), dp(8), 0)
@@ -240,21 +252,22 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6))
         )
 
-        osdNextTitle = TextView(this).apply {
-            setTextColor(0xFF90A4AE.toInt())
+        osdNextList = TextView(this).apply {
+            setTextColor(0xFFB0BEC5.toInt())
             textSize = 15f
-            setPadding(0, dp(6), 0, 0)
-            maxLines = 1
+            setPadding(0, dp(8), 0, 0)
+            setLineSpacing(dp(3).toFloat(), 1f)
+            maxLines = 4
             ellipsize = TextUtils.TruncateAt.END
         }
-        osdPanel.addView(osdNextTitle)
+        osdPanel.addView(osdNextList)
 
         val osdParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM
         ).apply {
-            setMargins(dp(40), 0, dp(40), dp(28))
+            setMargins(dp(40), 0, dp(40), dp(24))
         }
         root.addView(osdPanel, osdParams)
 
@@ -263,12 +276,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun initVlc() {
         val args = arrayListOf(
-            "--network-caching=1000",
-            "--deinterlace=-1"
+            "--network-caching=1500",
+            "--live-caching=1500",
+            "--avcodec-threads=4",
+            "--deinterlace=1",
+            "--deinterlace-mode=linear",
+            "--drop-late-frames",
+            "--skip-frames"
         )
+        if (!useHwDecoder) {
+            args.add("--avcodec-hw=none")
+        }
         libVLC = LibVLC(this, args)
         mediaPlayer = MediaPlayer(libVLC)
         mediaPlayer.attachViews(videoLayout, null, false, false)
+    }
+
+    private fun reinitVlc() {
+        mediaPlayer.stop()
+        mediaPlayer.detachViews()
+        mediaPlayer.release()
+        libVLC.release()
+        initVlc()
     }
 
     private fun showStatus(msg: String?) {
@@ -288,7 +317,7 @@ class MainActivity : AppCompatActivity() {
                     EnigmaApi.fetchBouquets(satIp)
                 }
                 if (loaded.isEmpty()) {
-                    showStatus("Nenalezeny žádné kanály na $satIp (MENU = změna IP)")
+                    showStatus("Nenalezeny žádné kanály na $satIp (MENU = nastavení)")
                     return@launch
                 }
                 bouquets = loaded
@@ -303,7 +332,7 @@ class MainActivity : AppCompatActivity() {
                 playCurrentChannel()
                 refreshEpg()
             } catch (e: Exception) {
-                showStatus("Chyba připojení k $satIp: ${e.message}\n(Stiskněte MENU pro změnu IP)")
+                showStatus("Chyba připojení k $satIp: ${e.message}\n(Stiskněte MENU pro nastavení)")
             }
         }
     }
@@ -315,11 +344,40 @@ class MainActivity : AppCompatActivity() {
                 val loadedEpg = withContext(Dispatchers.IO) {
                     EnigmaApi.fetchEpg(satIp, bouquet.sref)
                 }
-                epgMap = loadedEpg
+                // Keep richer per-channel EPG if already loaded for current channel
+                val currentSref = bouquet.channels.getOrNull(currentChannelIndex)?.sref
+                val existingCurrent = if (currentSref != null) epgMap[currentSref] else null
+
+                epgMap = loadedEpg.toMutableMap()
+                if (currentSref != null && existingCurrent != null && existingCurrent.nextList.size > 1) {
+                    epgMap[currentSref] = existingCurrent
+                }
+
                 adapter.updateData(bouquet.channels, epgMap, currentChannelIndex)
                 updateOsdText()
             } catch (_: Exception) {
-                // EPG error is non-fatal
+                // Non-fatal
+            }
+        }
+    }
+
+    private fun refreshCurrentChannelEpg(channelRef: String) {
+        channelEpgJob?.cancel()
+        channelEpgJob = scope.launch {
+            try {
+                val detailEpg = withContext(Dispatchers.IO) {
+                    EnigmaApi.fetchChannelEpg(satIp, channelRef, maxNext = 3)
+                }
+                if (detailEpg.now != null || detailEpg.nextList.isNotEmpty()) {
+                    epgMap[channelRef] = detailEpg
+                    val bouquet = bouquets.getOrNull(currentBouquetIndex)
+                    if (bouquet != null) {
+                        adapter.updateData(bouquet.channels, epgMap, currentChannelIndex)
+                    }
+                    updateOsdText()
+                }
+            } catch (_: Exception) {
+                // Non-fatal
             }
         }
     }
@@ -339,16 +397,40 @@ class MainActivity : AppCompatActivity() {
             .putInt(KEY_CHANNEL, currentChannelIndex)
             .apply()
 
-        val url = EnigmaApi.streamUrl(satIp, channel.sref)
-        val media = Media(libVLC, Uri.parse(url))
-        media.setHWDecoderEnabled(true, false)
-        media.addOption(":network-caching=1000")
-        mediaPlayer.media = media
-        media.release()
-        mediaPlayer.play()
-
         adapter.updateData(bouquet.channels, epgMap, currentChannelIndex)
         showOsd()
+        refreshCurrentChannelEpg(channel.sref)
+
+        playJob?.cancel()
+        mediaPlayer.stop()
+
+        playJob = scope.launch {
+            if (useZap) {
+                showStatus("Přepínám na ${channel.name}...")
+                try {
+                    withContext(Dispatchers.IO) {
+                        EnigmaApi.zap(satIp, channel.sref)
+                    }
+                    delay(500L)
+                } catch (_: Exception) {
+                    // Proceed to stream attempt even if zap fails
+                }
+                showStatus(null)
+            }
+
+            val url = EnigmaApi.streamUrl(satIp, channel.sref)
+            val media = Media(libVLC, Uri.parse(url))
+            media.setHWDecoderEnabled(useHwDecoder, false)
+            if (!useHwDecoder) {
+                media.addOption(":avcodec-hw=none")
+            }
+            media.addOption(":network-caching=1500")
+            media.addOption(":live-caching=1500")
+            media.addOption(":clock-jitter=0")
+            mediaPlayer.media = media
+            media.release()
+            mediaPlayer.play()
+        }
     }
 
     private fun switchChannel(delta: Int) {
@@ -362,7 +444,7 @@ class MainActivity : AppCompatActivity() {
         if (bouquets.isEmpty()) return
         currentBouquetIndex = (currentBouquetIndex + delta + bouquets.size) % bouquets.size
         currentChannelIndex = 0
-        epgMap = emptyMap()
+        epgMap = mutableMapOf()
         refreshBouquetUi()
         focusChannelInList(0)
         refreshEpg()
@@ -408,13 +490,18 @@ class MainActivity : AppCompatActivity() {
             osdProgress.visibility = View.INVISIBLE
         }
 
-        val next = epg?.next
-        if (next != null) {
-            val nextStart = timeFmt.format(Date(next.beginSec * 1000L))
-            osdNextTitle.text = "Následuje ($nextStart): ${next.title}"
-            osdNextTitle.visibility = View.VISIBLE
+        val nextItems = epg?.nextList.orEmpty()
+        if (nextItems.isNotEmpty()) {
+            val sb = StringBuilder()
+            nextItems.take(3).forEachIndexed { idx, ev ->
+                if (idx > 0) sb.append("\n")
+                val startStr = timeFmt.format(Date(ev.beginSec * 1000L))
+                sb.append("$startStr  ${ev.title}")
+            }
+            osdNextList.text = sb.toString()
+            osdNextList.visibility = View.VISIBLE
         } else {
-            osdNextTitle.visibility = View.GONE
+            osdNextList.visibility = View.GONE
         }
     }
 
@@ -422,27 +509,71 @@ class MainActivity : AppCompatActivity() {
         updateOsdText()
         osdPanel.visibility = View.VISIBLE
         uiHandler.removeCallbacks(hideOsdRunnable)
-        uiHandler.postDelayed(hideOsdRunnable, 5000L)
+        uiHandler.postDelayed(hideOsdRunnable, 6500L)
     }
 
-    private fun showIpDialog() {
-        val input = EditText(this).apply {
+    private fun showSettingsDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+
+        val ipLabel = TextView(this).apply {
+            text = "IP adresa satelitu:"
+            textSize = 15f
+        }
+        val ipInput = EditText(this).apply {
             setText(satIp)
             setSelection(text.length)
             setSingleLine(true)
         }
+
+        val zapCheck = CheckBox(this).apply {
+            text = "Přepínat kanál na satelitu (Zap před streamem)"
+            isChecked = useZap
+            setPadding(0, dp(10), 0, dp(6))
+        }
+
+        val hwCheck = CheckBox(this).apply {
+            text = "Hardwarový dekodér videa (vypni při zamrzání obrazu)"
+            isChecked = useHwDecoder
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
+        container.addView(ipLabel)
+        container.addView(ipInput)
+        container.addView(zapCheck)
+        container.addView(hwCheck)
+
         AlertDialog.Builder(this)
-            .setTitle("IP adresa satelitu")
-            .setView(input)
+            .setTitle("Nastavení SatStream TV")
+            .setView(container)
             .setPositiveButton("Uložit") { _, _ ->
-                val newIp = input.text.toString().trim()
-                if (newIp.isNotEmpty()) {
-                    satIp = newIp
-                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-                        .putString(KEY_IP, satIp)
-                        .apply()
-                    channelPanel.visibility = View.GONE
+                val newIp = ipInput.text.toString().trim()
+                val newZap = zapCheck.isChecked
+                val newHw = hwCheck.isChecked
+
+                val ipChanged = newIp.isNotEmpty() && newIp != satIp
+                val hwChanged = newHw != useHwDecoder
+
+                if (newIp.isNotEmpty()) satIp = newIp
+                useZap = newZap
+                useHwDecoder = newHw
+
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putString(KEY_IP, satIp)
+                    .putBoolean(KEY_ZAP, useZap)
+                    .putBoolean(KEY_HW_DEC, useHwDecoder)
+                    .apply()
+
+                channelPanel.visibility = View.GONE
+                if (hwChanged) {
+                    reinitVlc()
+                }
+                if (ipChanged) {
                     loadData()
+                } else {
+                    playCurrentChannel()
                 }
             }
             .setNegativeButton("Zrušit", null)
@@ -451,7 +582,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_MENU) {
-            showIpDialog()
+            showSettingsDialog()
             return true
         }
 
@@ -490,7 +621,9 @@ class MainActivity : AppCompatActivity() {
                 if (osdPanel.visibility == View.VISIBLE) {
                     osdPanel.visibility = View.GONE
                 } else {
-                    refreshEpg()
+                    val chRef = bouquets.getOrNull(currentBouquetIndex)
+                        ?.channels?.getOrNull(currentChannelIndex)?.sref
+                    if (chRef != null) refreshCurrentChannelEpg(chRef)
                     showOsd()
                 }
                 true
@@ -516,6 +649,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        playJob?.cancel()
         mediaPlayer.stop()
     }
 

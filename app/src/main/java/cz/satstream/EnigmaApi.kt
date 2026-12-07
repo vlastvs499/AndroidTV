@@ -31,7 +31,7 @@ data class EpgEvent(
 
 data class ChannelEpg(
     val now: EpgEvent? = null,
-    val next: EpgEvent? = null
+    val nextList: List<EpgEvent> = emptyList()
 )
 
 object EnigmaApi {
@@ -50,6 +50,11 @@ object EnigmaApi {
         } finally {
             conn.disconnect()
         }
+    }
+
+    fun zap(ip: String, channelRef: String) {
+        val encodedRef = URLEncoder.encode(channelRef, "UTF-8")
+        httpGet("http://$ip/api/zap?sRef=$encodedRef")
     }
 
     fun fetchBouquets(ip: String): List<Bouquet> {
@@ -110,10 +115,46 @@ object EnigmaApi {
         val map = mutableMapOf<String, ChannelEpg>()
         for ((sref, list) in grouped) {
             val nowEv = list.getOrNull(0)
-            val nextEv = list.getOrNull(1)
-            map[sref] = ChannelEpg(now = nowEv, next = nextEv)
+            val nextList = list.drop(1).take(3)
+            map[sref] = ChannelEpg(now = nowEv, nextList = nextList)
         }
         return map
+    }
+
+    fun fetchChannelEpg(ip: String, channelRef: String, maxNext: Int = 3): ChannelEpg {
+        val encodedRef = URLEncoder.encode(channelRef, "UTF-8")
+        val body = httpGet("http://$ip/api/epgservice?sRef=$encodedRef")
+        val root = JSONObject(body)
+        val events = root.optJSONArray("events") ?: return ChannelEpg()
+
+        val fallbackNow = System.currentTimeMillis() / 1000L
+        val upcoming = mutableListOf<EpgEvent>()
+
+        for (i in 0 until events.length()) {
+            val eObj = events.getJSONObject(i)
+            val title = eObj.optString("title", "").trim()
+            if (title.isEmpty()) continue
+
+            val beginSec = eObj.optLong("begin_timestamp", 0L)
+            val durationSec = eObj.optLong("duration_sec", 0L)
+            val nowSec = eObj.optLong("now_timestamp", fallbackNow)
+
+            if (beginSec + durationSec > nowSec) {
+                upcoming.add(
+                    EpgEvent(
+                        title = title,
+                        beginSec = beginSec,
+                        durationSec = durationSec,
+                        nowSec = nowSec
+                    )
+                )
+            }
+        }
+
+        upcoming.sortBy { it.beginSec }
+        val nowEv = upcoming.firstOrNull()
+        val nextEvs = if (upcoming.size > 1) upcoming.drop(1).take(maxNext) else emptyList()
+        return ChannelEpg(now = nowEv, nextList = nextEvs)
     }
 
     fun streamUrl(ip: String, channelRef: String): String {
