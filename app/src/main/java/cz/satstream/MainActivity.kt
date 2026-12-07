@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_HW_DEC = "use_hw_decoder"
         private const val KEY_EXTENDED_EPG = "use_extended_epg"
         private const val DEFAULT_IP = "192.168.1.130"
+        private const val STREAM_CACHE_MS = 750
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -99,6 +100,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var osdProgress: ProgressBar
     private lateinit var osdNextList: TextView
 
+    // Top-right channel number input overlay
+    private lateinit var numberInputText: TextView
+    private val numberBuffer = StringBuilder()
+
     private lateinit var statusText: TextView
 
     private var satIp: String = DEFAULT_IP
@@ -113,6 +118,10 @@ class MainActivity : AppCompatActivity() {
 
     private val hideOsdRunnable = Runnable {
         osdPanel.visibility = View.GONE
+    }
+
+    private val commitNumberRunnable = Runnable {
+        commitNumberInput()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -463,7 +472,61 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(osdPanel, osdParams)
 
+        // 4) Top-right numeric channel input badge
+        numberInputText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 36f
+            setTypeface(null, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                setColor(0xE60D47A1.toInt())
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(2), 0xFF64B5F6.toInt())
+            }
+            setPadding(dp(24), dp(10), dp(24), dp(10))
+            visibility = View.GONE
+        }
+        val numParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply {
+            setMargins(0, dp(28), dp(36), 0)
+        }
+        root.addView(numberInputText, numParams)
+
         setContentView(root)
+    }
+
+    private fun handleDigitKey(digit: Int) {
+        if (bouquets.isEmpty()) return
+        if (numberBuffer.length >= 4) {
+            numberBuffer.clear()
+        }
+        numberBuffer.append(digit)
+        numberInputText.text = numberBuffer.toString()
+        numberInputText.visibility = View.VISIBLE
+
+        uiHandler.removeCallbacks(commitNumberRunnable)
+        uiHandler.postDelayed(commitNumberRunnable, 1500L)
+    }
+
+    private fun commitNumberInput() {
+        uiHandler.removeCallbacks(commitNumberRunnable)
+        val raw = numberBuffer.toString()
+        numberBuffer.clear()
+        numberInputText.visibility = View.GONE
+
+        val num = raw.toIntOrNull() ?: return
+        val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
+        val targetIdx = num - 1
+        if (targetIdx in bouquet.channels.indices) {
+            currentChannelIndex = targetIdx
+            sideOverlayContainer.visibility = View.GONE
+            epgOverlay.visibility = View.GONE
+            playCurrentChannel()
+        } else {
+            Toast.makeText(this, "Kanál č. $num v tomto buketu není", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun updateSideEpgBox(index: Int) {
@@ -478,7 +541,6 @@ class MainActivity : AppCompatActivity() {
         sideEpgTitle.text = "Následuje: ${channel.name}"
         renderSideEpgList(epgMap[channel.sref])
 
-        // Fetch on demand if fewer than 5 upcoming shows are cached
         val existing = epgMap[channel.sref]
         if (existing == null || existing.nextList.size < 5) {
             sideEpgJob?.cancel()
@@ -696,8 +758,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun initVlc() {
         val args = arrayListOf(
-            "--network-caching=1500",
-            "--live-caching=1500",
+            "--network-caching=$STREAM_CACHE_MS",
+            "--live-caching=$STREAM_CACHE_MS",
             "--avcodec-threads=4",
             "--deinterlace=1",
             "--deinterlace-mode=linear",
@@ -733,8 +795,10 @@ class MainActivity : AppCompatActivity() {
         showStatus("Připojuji k $satIp ...")
         scope.launch {
             try {
-                val loaded = withContext(Dispatchers.IO) {
-                    EnigmaApi.fetchBouquets(satIp)
+                val (loaded, currentSatRef) = withContext(Dispatchers.IO) {
+                    val bList = EnigmaApi.fetchBouquets(satIp)
+                    val curRef = EnigmaApi.fetchCurrentServiceRef(satIp)
+                    Pair(bList, curRef)
                 }
                 if (loaded.isEmpty()) {
                     showStatus("Nenalezeny žádné kanály na $satIp (MENU / ŽLUTÉ = nastavení IP)")
@@ -742,15 +806,36 @@ class MainActivity : AppCompatActivity() {
                 }
                 bouquets = loaded
 
-                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                currentBouquetIndex = prefs.getInt(KEY_BOUQUET, 0).coerceIn(0, bouquets.lastIndex)
-                val chList = bouquets[currentBouquetIndex].channels
-                currentChannelIndex = prefs.getInt(KEY_CHANNEL, 0).coerceIn(0, chList.lastIndex)
+                var matchedBouquet = -1
+                var matchedChannel = -1
+                if (!currentSatRef.isNullOrEmpty()) {
+                    outer@ for (bi in bouquets.indices) {
+                        val chs = bouquets[bi].channels
+                        for (ci in chs.indices) {
+                            if (chs[ci].sref.equals(currentSatRef, ignoreCase = true)) {
+                                matchedBouquet = bi
+                                matchedChannel = ci
+                                break@outer
+                            }
+                        }
+                    }
+                }
+
+                val alreadyTuned = matchedBouquet >= 0 && matchedChannel >= 0
+                if (alreadyTuned) {
+                    currentBouquetIndex = matchedBouquet
+                    currentChannelIndex = matchedChannel
+                } else {
+                    val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    currentBouquetIndex = prefs.getInt(KEY_BOUQUET, 0).coerceIn(0, bouquets.lastIndex)
+                    val chList = bouquets[currentBouquetIndex].channels
+                    currentChannelIndex = prefs.getInt(KEY_CHANNEL, 0).coerceIn(0, chList.lastIndex)
+                }
 
                 showStatus(null)
                 loadBouquetEpgFromCacheAndNetwork()
                 refreshBouquetUi()
-                playCurrentChannel()
+                playCurrentChannel(skipZap = alreadyTuned)
             } catch (e: Exception) {
                 showStatus("Chyba připojení k $satIp: ${e.message}\n(Stiskněte MENU nebo ŽLUTÉ pro nastavení IP)")
             }
@@ -830,7 +915,7 @@ class MainActivity : AppCompatActivity() {
         epgChannelAdapter.setChannels(bouquet.channels, epgMap, currentChannelIndex)
     }
 
-    private fun playCurrentChannel() {
+    private fun playCurrentChannel(skipZap: Boolean = false) {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         val channel = bouquet.channels.getOrNull(currentChannelIndex) ?: return
 
@@ -848,13 +933,13 @@ class MainActivity : AppCompatActivity() {
         mediaPlayer.stop()
 
         playJob = scope.launch {
-            if (useZap) {
+            if (useZap && !skipZap) {
                 showStatus("Přepínám na ${channel.name}...")
                 try {
                     withContext(Dispatchers.IO) {
                         EnigmaApi.zap(satIp, channel.sref)
                     }
-                    delay(500L)
+                    delay(400L)
                 } catch (_: Exception) {
                     // Proceed even if zap fails
                 }
@@ -867,8 +952,8 @@ class MainActivity : AppCompatActivity() {
             if (!useHwDecoder) {
                 media.addOption(":avcodec-hw=none")
             }
-            media.addOption(":network-caching=1500")
-            media.addOption(":live-caching=1500")
+            media.addOption(":network-caching=$STREAM_CACHE_MS")
+            media.addOption(":live-caching=$STREAM_CACHE_MS")
             media.addOption(":clock-jitter=0")
             mediaPlayer.media = media
             media.release()
@@ -1085,6 +1170,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        // Numeric keys (0-9 and numpad 0-9) for direct channel selection
+        val digit = when (keyCode) {
+            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> keyCode - KeyEvent.KEYCODE_0
+            in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> keyCode - KeyEvent.KEYCODE_NUMPAD_0
+            else -> -1
+        }
+        if (digit >= 0) {
+            handleDigitKey(digit)
+            return true
+        }
+
+        // Confirm numeric input immediately on OK / ENTER
+        if (numberBuffer.isNotEmpty() &&
+            (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
+        ) {
+            commitNumberInput()
+            return true
+        }
+
         if (keyCode == KeyEvent.KEYCODE_MENU ||
             keyCode == KeyEvent.KEYCODE_SETTINGS ||
             keyCode == KeyEvent.KEYCODE_PROG_YELLOW
@@ -1158,11 +1262,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 true
             }
-            KeyEvent.KEYCODE_DPAD_UP -> {
-                openChannelList()
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_DOWN -> {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
                 openChannelList()
                 true
             }
@@ -1175,7 +1275,12 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             KeyEvent.KEYCODE_BACK -> {
-                if (osdPanel.visibility == View.VISIBLE) {
+                if (numberBuffer.isNotEmpty()) {
+                    uiHandler.removeCallbacks(commitNumberRunnable)
+                    numberBuffer.clear()
+                    numberInputText.visibility = View.GONE
+                    true
+                } else if (osdPanel.visibility == View.VISIBLE) {
                     osdPanel.visibility = View.GONE
                     true
                 } else {
@@ -1202,6 +1307,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         uiHandler.removeCallbacks(hideOsdRunnable)
+        uiHandler.removeCallbacks(commitNumberRunnable)
         scope.cancel()
         mediaPlayer.detachViews()
         mediaPlayer.release()

@@ -63,6 +63,23 @@ object EnigmaApi {
         httpGet("http://$ip/api/zap?sRef=$encodedRef", readTimeoutMs = 5000)
     }
 
+    fun fetchCurrentServiceRef(ip: String): String? {
+        return try {
+            val body = httpGet("http://$ip/api/getcurrent", readTimeoutMs = 5000)
+            val root = JSONObject(body)
+            val info = root.optJSONObject("info")
+            val now = root.optJSONObject("now")
+            val candidates = listOf(
+                info?.optString("ref", "") ?: "",
+                info?.optString("sref", "") ?: "",
+                now?.optString("sref", "") ?: ""
+            )
+            candidates.firstOrNull { it.isNotBlank() && it != "N/A" }?.trim()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun fetchBouquets(ip: String): List<Bouquet> {
         val body = httpGet("http://$ip/api/getallservices")
         val root = JSONObject(body)
