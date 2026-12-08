@@ -17,6 +17,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -48,13 +49,14 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val PREFS_NAME = "satstream_prefs"
-        private const val KEY_IP = "sat_ip"
         private const val KEY_BOUQUET = "last_bouquet"
         private const val KEY_CHANNEL = "last_channel"
         private const val KEY_ZAP = "use_zap"
         private const val KEY_HW_DEC = "use_hw_decoder"
         private const val KEY_EXTENDED_EPG = "use_extended_epg"
-        private const val DEFAULT_IP = "192.168.1.130"
+        private const val IP_MAREK = "192.168.1.110"
+        private const val IP_MARCI = "192.168.1.130"
+        private const val DEFAULT_IP = IP_MAREK
         private const val STREAM_CACHE_MS = 750
     }
 
@@ -75,6 +77,7 @@ class MainActivity : AppCompatActivity() {
     // Left Channel List + optional right compact EPG popup
     private lateinit var sideOverlayContainer: LinearLayout
     private lateinit var channelPanel: LinearLayout
+    private lateinit var sideSatBadge: TextView
     private lateinit var bouquetTitle: TextView
     private lateinit var recyclerView: RecyclerView
     private lateinit var adapter: ChannelAdapter
@@ -83,7 +86,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sideEpgListContainer: LinearLayout
     private var focusedSideIndex: Int = 0
 
-    // Fullscreen Two-Column EPG Overlay (Red button)
+    // Fullscreen Two-Column EPG Overlay (Yellow button)
     private lateinit var epgOverlay: LinearLayout
     private lateinit var epgOverlayTitle: TextView
     private lateinit var epgChannelRecycler: RecyclerView
@@ -95,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     // Bottom OSD Info Bar
     private lateinit var osdPanel: LinearLayout
     private lateinit var osdChannelName: TextView
+    private lateinit var osdSatInfo: TextView
     private lateinit var osdNowTitle: TextView
     private lateinit var osdNowTime: TextView
     private lateinit var osdProgress: ProgressBar
@@ -106,6 +110,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
 
+    // Always start on 192.168.1.110 (Marek)
     private var satIp: String = DEFAULT_IP
     private var useZap: Boolean = true
     private var useHwDecoder: Boolean = false
@@ -129,7 +134,7 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        satIp = prefs.getString(KEY_IP, DEFAULT_IP) ?: DEFAULT_IP
+        satIp = DEFAULT_IP
         useZap = prefs.getBoolean(KEY_ZAP, true)
         useHwDecoder = prefs.getBoolean(KEY_HW_DEC, false)
         useExtendedEpg = prefs.getBoolean(KEY_EXTENDED_EPG, true)
@@ -137,6 +142,22 @@ class MainActivity : AppCompatActivity() {
         buildUi()
         initVlc()
         loadData()
+    }
+
+    private fun satLabel(ip: String): String {
+        return when (ip) {
+            IP_MAREK -> ".110 Marek"
+            IP_MARCI -> ".130 Marci"
+            else -> ip
+        }
+    }
+
+    private fun satFullLabel(ip: String): String {
+        return when (ip) {
+            IP_MAREK -> "$IP_MAREK  Marek"
+            IP_MARCI -> "$IP_MARCI  Marci"
+            else -> ip
+        }
     }
 
     private fun dp(value: Int): Int {
@@ -188,14 +209,24 @@ class MainActivity : AppCompatActivity() {
         channelPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xE610141A.toInt())
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
+
+        sideSatBadge = TextView(this).apply {
+            setTextColor(0xFFFFD54F.toInt())
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), dp(2))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        channelPanel.addView(sideSatBadge)
 
         bouquetTitle = TextView(this).apply {
             setTextColor(0xFF64B5F6.toInt())
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(8), dp(4), dp(8), dp(10))
+            setPadding(dp(8), dp(2), dp(8), dp(10))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -231,7 +262,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         val hintText = TextView(this).apply {
-            text = "◄ ► Buket  |  OK Přehrát  |  ČERVENÉ EPG  |  MENU/ŽLUTÉ Nastavení"
+            text = "◄ ► Buket  |  OK Přehrát  |  ŽLUTÉ EPG  |  ČERVENÉ Výběr IP"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 12f
             setPadding(dp(8), dp(8), dp(8), 0)
@@ -287,7 +318,7 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // 2) Fullscreen Two-Column Vertical EPG Overlay (Red Button)
+        // 2) Fullscreen Two-Column Vertical EPG Overlay (Yellow Button)
         epgOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xF50B0F14.toInt())
@@ -388,7 +419,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         val epgHint = TextView(this).apply {
-            text = "▲ ▼ Výběr stanice  |  ◄ ► Změna buketu  |  OK Přepnout na stanici  |  ZPĚT / ČERVENÉ Zavřít"
+            text = "▲ ▼ Výběr stanice  |  ◄ ► Změna buketu  |  OK Přepnout  |  ZPĚT / ŽLUTÉ Zavřít"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 13f
             setPadding(dp(6), dp(10), dp(6), 0)
@@ -415,6 +446,11 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
 
+        val osdTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
         osdChannelName = TextView(this).apply {
             setTextColor(0xFF64B5F6.toInt())
             textSize = 24f
@@ -422,7 +458,20 @@ class MainActivity : AppCompatActivity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        osdPanel.addView(osdChannelName)
+        osdSatInfo = TextView(this).apply {
+            setTextColor(0xFFFFD54F.toInt())
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                setColor(0xFF1A2634.toInt())
+                cornerRadius = dp(6).toFloat()
+                setStroke(dp(1), 0xFF37474F.toInt())
+            }
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        osdTopRow.addView(osdChannelName, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        osdTopRow.addView(osdSatInfo)
+        osdPanel.addView(osdTopRow)
 
         val nowRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -792,7 +841,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadData() {
-        showStatus("Připojuji k $satIp ...")
+        showStatus("Připojuji k ${satFullLabel(satIp)} ...")
         scope.launch {
             try {
                 val (loaded, currentSatRef) = withContext(Dispatchers.IO) {
@@ -801,7 +850,7 @@ class MainActivity : AppCompatActivity() {
                     Pair(bList, curRef)
                 }
                 if (loaded.isEmpty()) {
-                    showStatus("Nenalezeny žádné kanály na $satIp (MENU / ŽLUTÉ = nastavení IP)")
+                    showStatus("Nenalezeny žádné kanály na ${satFullLabel(satIp)} (ČERVENÉ / MENU = výběr IP)")
                     return@launch
                 }
                 bouquets = loaded
@@ -837,7 +886,7 @@ class MainActivity : AppCompatActivity() {
                 refreshBouquetUi()
                 playCurrentChannel(skipZap = alreadyTuned)
             } catch (e: Exception) {
-                showStatus("Chyba připojení k $satIp: ${e.message}\n(Stiskněte MENU nebo ŽLUTÉ pro nastavení IP)")
+                showStatus("Chyba připojení k ${satFullLabel(satIp)}: ${e.message}\n(Stiskněte ČERVENÉ nebo MENU pro výběr IP)")
             }
         }
     }
@@ -909,8 +958,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshBouquetUi() {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
+        sideSatBadge.text = "Satelit: ${satLabel(satIp)}"
         bouquetTitle.text = "◄ ${bouquet.name} (${bouquet.channels.size}) ►"
-        epgOverlayTitle.text = "EPG PŘEHLED: ◄ ${bouquet.name} ►"
+        epgOverlayTitle.text = "EPG [${satLabel(satIp)}]:  ◄ ${bouquet.name} ►"
         adapter.setChannels(bouquet.channels, epgMap, currentChannelIndex)
         epgChannelAdapter.setChannels(bouquet.channels, epgMap, currentChannelIndex)
     }
@@ -1052,6 +1102,7 @@ class MainActivity : AppCompatActivity() {
         val epg = epgMap[channel.sref]
 
         osdChannelName.text = "${currentChannelIndex + 1}. ${channel.name}"
+        osdSatInfo.text = satLabel(satIp)
 
         val now = epg?.now
         if (now != null) {
@@ -1089,15 +1140,68 @@ class MainActivity : AppCompatActivity() {
         uiHandler.postDelayed(hideOsdRunnable, 6500L)
     }
 
-    private fun showSettingsDialog() {
+    private fun switchToSatellite(newIp: String) {
+        if (newIp.isBlank()) return
+        satIp = newIp.trim()
+        bouquets = emptyList()
+        epgMap = mutableMapOf()
+        sideOverlayContainer.visibility = View.GONE
+        epgOverlay.visibility = View.GONE
+        osdPanel.visibility = View.GONE
+        mediaPlayer.stop()
+        loadData()
+    }
+
+    private fun showIpAndSettingsDialog() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(8))
         }
 
-        val ipLabel = TextView(this).apply {
-            text = "IP adresa satelitu (porty 80 a 8001 zůstávají stejné):"
+        val quickLabel = TextView(this).apply {
+            text = "Rychlý výběr satelitu:"
             textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(8))
+        }
+        container.addView(quickLabel)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(12))
+        }
+
+        var dialogRef: AlertDialog? = null
+
+        val btnMarek = Button(this).apply {
+            text = if (satIp == IP_MAREK) "● .110 Marek" else ".110 Marek"
+            isAllCaps = false
+            textSize = 15f
+            setOnClickListener {
+                dialogRef?.dismiss()
+                switchToSatellite(IP_MAREK)
+            }
+        }
+        val btnMarci = Button(this).apply {
+            text = if (satIp == IP_MARCI) "● .130 Marci" else ".130 Marci"
+            isAllCaps = false
+            textSize = 15f
+            setOnClickListener {
+                dialogRef?.dismiss()
+                switchToSatellite(IP_MARCI)
+            }
+        }
+        btnRow.addView(btnMarek, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
+        btnRow.addView(btnMarci, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(8)
+        })
+        container.addView(btnRow)
+
+        val ipLabel = TextView(this).apply {
+            text = "Jiná IP adresa (porty 80 a 8001 zůstávají stejné):"
+            textSize = 14f
         }
         val ipInput = EditText(this).apply {
             setText(satIp)
@@ -1129,8 +1233,8 @@ class MainActivity : AppCompatActivity() {
         container.addView(hwCheck)
         container.addView(extEpgCheck)
 
-        AlertDialog.Builder(this)
-            .setTitle("Nastavení SatStream TV")
+        dialogRef = AlertDialog.Builder(this)
+            .setTitle("Výběr satelitu a nastavení")
             .setView(container)
             .setPositiveButton("Uložit") { _, _ ->
                 val newIp = ipInput.text.toString().trim()
@@ -1147,7 +1251,6 @@ class MainActivity : AppCompatActivity() {
                 useExtendedEpg = newExtEpg
 
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-                    .putString(KEY_IP, satIp)
                     .putBoolean(KEY_ZAP, useZap)
                     .putBoolean(KEY_HW_DEC, useHwDecoder)
                     .putBoolean(KEY_EXTENDED_EPG, useExtendedEpg)
@@ -1160,13 +1263,21 @@ class MainActivity : AppCompatActivity() {
                     reinitVlc()
                 }
                 if (ipChanged) {
-                    loadData()
+                    switchToSatellite(satIp)
                 } else {
                     playCurrentChannel()
                 }
             }
             .setNegativeButton("Zrušit", null)
-            .show()
+            .create()
+
+        dialogRef.show()
+        // Focus the other satellite button for 1-click switching
+        if (satIp == IP_MAREK) {
+            btnMarci.requestFocus()
+        } else {
+            btnMarek.requestFocus()
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -1189,15 +1300,17 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        if (keyCode == KeyEvent.KEYCODE_MENU ||
-            keyCode == KeyEvent.KEYCODE_SETTINGS ||
-            keyCode == KeyEvent.KEYCODE_PROG_YELLOW
+        // RED button (or MENU / SETTINGS): Satellite IP selection and settings
+        if (keyCode == KeyEvent.KEYCODE_PROG_RED ||
+            keyCode == KeyEvent.KEYCODE_MENU ||
+            keyCode == KeyEvent.KEYCODE_SETTINGS
         ) {
-            showSettingsDialog()
+            showIpAndSettingsDialog()
             return true
         }
 
-        if (keyCode == KeyEvent.KEYCODE_PROG_RED || keyCode == KeyEvent.KEYCODE_GUIDE) {
+        // YELLOW button (or GUIDE): Fullscreen vertical EPG overview
+        if (keyCode == KeyEvent.KEYCODE_PROG_YELLOW || keyCode == KeyEvent.KEYCODE_GUIDE) {
             if (epgOverlay.visibility == View.VISIBLE) {
                 epgOverlay.visibility = View.GONE
             } else {
