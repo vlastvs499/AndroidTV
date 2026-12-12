@@ -11,13 +11,26 @@ android {
         applicationId "cz.satstream"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode 10
+        versionName "1.9"
+    }
+
+    signingConfigs {
+        fixedDebug {
+            storeFile file('satstream.keystore')
+            storePassword 'satstream123'
+            keyAlias 'satstream'
+            keyPassword 'satstream123'
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig signingConfigs.fixedDebug
+        }
         release {
             minifyEnabled false
+            signingConfig signingConfigs.fixedDebug
         }
     }
 
