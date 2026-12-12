@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
         private const val IP_MARCI = "192.168.1.130"
         private const val DEFAULT_IP = IP_MAREK
         private const val STREAM_CACHE_MS = 750
+        private const val AUDIO_LANG_PREF = "ces,cze,cs,slk,slo,sk"
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -262,7 +263,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         val hintText = TextView(this).apply {
-            text = "◄ ► Buket  |  OK Přehrát  |  ŽLUTÉ EPG  |  ČERVENÉ Výběr IP"
+            text = "◄ ► Buket | ŽLUTÉ EPG | ČERVENÉ IP | ZELENÉ Zvuk"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 12f
             setPadding(dp(8), dp(8), dp(8), 0)
@@ -546,6 +547,23 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
     }
 
+    private fun cycleAudioTrack() {
+        val tracks = mediaPlayer.audioTracks?.filter { it.id != -1 } ?: emptyList()
+        if (tracks.isEmpty()) {
+            Toast.makeText(this, "Žádné další zvukové stopy", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (tracks.size == 1) {
+            Toast.makeText(this, "Zvuk: ${tracks[0].name}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val currentId = mediaPlayer.audioTrack
+        val currentIdx = tracks.indexOfFirst { it.id == currentId }
+        val nextTrack = tracks[(currentIdx + 1) % tracks.size]
+        mediaPlayer.setAudioTrack(nextTrack.id)
+        Toast.makeText(this, "Zvuk: ${nextTrack.name}", Toast.LENGTH_SHORT).show()
+    }
+
     private fun handleDigitKey(digit: Int) {
         if (bouquets.isEmpty()) return
         if (numberBuffer.length >= 4) {
@@ -809,6 +827,7 @@ class MainActivity : AppCompatActivity() {
         val args = arrayListOf(
             "--network-caching=$STREAM_CACHE_MS",
             "--live-caching=$STREAM_CACHE_MS",
+            "--audio-language=$AUDIO_LANG_PREF",
             "--avcodec-threads=4",
             "--deinterlace=1",
             "--deinterlace-mode=linear",
@@ -1004,6 +1023,7 @@ class MainActivity : AppCompatActivity() {
             }
             media.addOption(":network-caching=$STREAM_CACHE_MS")
             media.addOption(":live-caching=$STREAM_CACHE_MS")
+            media.addOption(":audio-language=$AUDIO_LANG_PREF")
             media.addOption(":clock-jitter=0")
             mediaPlayer.media = media
             media.release()
@@ -1272,7 +1292,6 @@ class MainActivity : AppCompatActivity() {
             .create()
 
         dialogRef.show()
-        // Focus the other satellite button for 1-click switching
         if (satIp == IP_MAREK) {
             btnMarci.requestFocus()
         } else {
@@ -1297,6 +1316,12 @@ class MainActivity : AppCompatActivity() {
             (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
         ) {
             commitNumberInput()
+            return true
+        }
+
+        // GREEN button (or AUDIO button): Cycle audio tracks manually
+        if (keyCode == KeyEvent.KEYCODE_PROG_GREEN || keyCode == KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK) {
+            cycleAudioTrack()
             return true
         }
 
