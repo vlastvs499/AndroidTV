@@ -35,6 +35,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.videolan.libvlc.LibVLC
@@ -70,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     private var bouquetEpgJob: Job? = null
     private var focusedEpgJob: Job? = null
     private var sideEpgJob: Job? = null
+    private var remoteMonitorJob: Job? = null
 
     private lateinit var libVLC: LibVLC
     private lateinit var mediaPlayer: MediaPlayer
@@ -109,6 +111,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var numberInputText: TextView
     private val numberBuffer = StringBuilder()
 
+    // Prominent top warning banner when receiver is switched manually
+    private lateinit var remoteWarningText: TextView
+
     private lateinit var statusText: TextView
 
     // Always start on 192.168.1.110 (Marek)
@@ -122,8 +127,17 @@ class MainActivity : AppCompatActivity() {
     private var epgMap: MutableMap<String, ChannelEpg> = mutableMapOf()
     private var lastBackPressTime: Long = 0L
 
+    // Tracking for remote switch detection
+    private var currentPlayingSref: String? = null
+    private var lastLocalTuneTimeMs: Long = 0L
+    private var lastWarnedRemoteSref: String? = null
+
     private val hideOsdRunnable = Runnable {
         osdPanel.visibility = View.GONE
+    }
+
+    private val hideWarningRunnable = Runnable {
+        remoteWarningText.visibility = View.GONE
     }
 
     private val commitNumberRunnable = Runnable {
@@ -143,6 +157,7 @@ class MainActivity : AppCompatActivity() {
         buildUi()
         initVlc()
         loadData()
+        startRemoteSwitchMonitor()
     }
 
     private fun satLabel(ip: String): String {
@@ -544,7 +559,64 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(numberInputText, numParams)
 
+        // 5) Prominent top-center warning banner for remote receiver switch
+        remoteWarningText = TextView(this).apply {
+            text = "Pozor! Na přijímači někdo ručně přepnul!"
+            setTextColor(Color.WHITE)
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(0xE6B71C1C.toInt())
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(2), 0xFFFF8A80.toInt())
+            }
+            setPadding(dp(26), dp(14), dp(26), dp(14))
+            visibility = View.GONE
+        }
+        val warnParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        ).apply {
+            setMargins(dp(24), dp(28), dp(24), 0)
+        }
+        root.addView(remoteWarningText, warnParams)
+
         setContentView(root)
+    }
+
+    private fun showRemoteSwitchWarning() {
+        remoteWarningText.text = "Pozor! Na přijímači někdo ručně přepnul!"
+        remoteWarningText.visibility = View.VISIBLE
+        uiHandler.removeCallbacks(hideWarningRunnable)
+        uiHandler.postDelayed(hideWarningRunnable, 8000L)
+    }
+
+    private fun startRemoteSwitchMonitor() {
+        remoteMonitorJob?.cancel()
+        remoteMonitorJob = scope.launch {
+            while (isActive) {
+                delay(4000L)
+                val expectedSref = currentPlayingSref
+                if (expectedSref.isNullOrEmpty()) continue
+                if (System.currentTimeMillis() - lastLocalTuneTimeMs < 5500L) continue
+
+                val activeRemoteRef = withContext(Dispatchers.IO) {
+                    EnigmaApi.fetchCurrentServiceRef(satIp)
+                }
+                if (!activeRemoteRef.isNullOrEmpty() &&
+                    !activeRemoteRef.equals(expectedSref, ignoreCase = true)
+                ) {
+                    if (lastWarnedRemoteSref != activeRemoteRef) {
+                        lastWarnedRemoteSref = activeRemoteRef
+                        showRemoteSwitchWarning()
+                    }
+                } else if (activeRemoteRef != null && activeRemoteRef.equals(expectedSref, ignoreCase = true)) {
+                    lastWarnedRemoteSref = null
+                }
+            }
+        }
     }
 
     private fun cycleAudioTrack() {
@@ -594,6 +666,25 @@ class MainActivity : AppCompatActivity() {
         } else {
             Toast.makeText(this, "Kanál č. $num v tomto buketu není", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    // Immediately advance any finished shows in memory before network refresh completes
+    private fun pruneExpiredEpgInMemory() {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val updated = mutableMapOf<String, ChannelEpg>()
+        for ((sref, chEpg) in epgMap) {
+            val all = mutableListOf<EpgEvent>()
+            if (chEpg.now != null) all.add(chEpg.now)
+            all.addAll(chEpg.nextList)
+            val upcoming = all.filter { it.endSec > nowSec }.sortedBy { it.beginSec }
+            if (upcoming.isNotEmpty()) {
+                updated[sref] = ChannelEpg(
+                    now = upcoming.firstOrNull(),
+                    nextList = if (upcoming.size > 1) upcoming.drop(1) else emptyList()
+                )
+            }
+        }
+        epgMap = updated
     }
 
     private fun updateSideEpgBox(index: Int) {
@@ -914,19 +1005,21 @@ class MainActivity : AppCompatActivity() {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         bouquetEpgJob?.cancel()
         bouquetEpgJob = scope.launch {
-            val cached = withContext(Dispatchers.IO) {
-                EnigmaApi.loadEpgCache(filesDir, satIp, bouquet.sref, maxNext = 7)
-            }
-            if (cached.isNotEmpty()) {
-                epgMap = cached.toMutableMap()
-                adapter.updateEpgOnly(epgMap)
-                epgChannelAdapter.updateEpgOnly(epgMap)
-                updateOsdText()
-                if (epgOverlay.visibility == View.VISIBLE) {
-                    updateEpgDetailPane(focusedEpgIndex)
+            if (epgMap.isEmpty()) {
+                val cached = withContext(Dispatchers.IO) {
+                    EnigmaApi.loadEpgCache(filesDir, satIp, bouquet.sref, maxNext = 7)
                 }
-                if (sideOverlayContainer.visibility == View.VISIBLE && useExtendedEpg) {
-                    updateSideEpgBox(focusedSideIndex)
+                if (cached.isNotEmpty()) {
+                    epgMap = cached.toMutableMap()
+                    adapter.updateEpgOnly(epgMap)
+                    epgChannelAdapter.updateEpgOnly(epgMap)
+                    updateOsdText()
+                    if (epgOverlay.visibility == View.VISIBLE) {
+                        updateEpgDetailPane(focusedEpgIndex)
+                    }
+                    if (sideOverlayContainer.visibility == View.VISIBLE && useExtendedEpg) {
+                        updateSideEpgBox(focusedSideIndex)
+                    }
                 }
             }
 
@@ -987,6 +1080,12 @@ class MainActivity : AppCompatActivity() {
     private fun playCurrentChannel(skipZap: Boolean = false) {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         val channel = bouquet.channels.getOrNull(currentChannelIndex) ?: return
+
+        currentPlayingSref = channel.sref
+        lastLocalTuneTimeMs = System.currentTimeMillis()
+        lastWarnedRemoteSref = null
+        remoteWarningText.visibility = View.GONE
+        uiHandler.removeCallbacks(hideWarningRunnable)
 
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putInt(KEY_BOUQUET, currentBouquetIndex)
@@ -1066,11 +1165,16 @@ class MainActivity : AppCompatActivity() {
         sideOverlayContainer.visibility = View.VISIBLE
         sideEpgPanel.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
         focusedSideIndex = currentChannelIndex
+
+        // Immediately advance any expired shows in memory, then fetch fresh EPG for the whole bouquet
+        pruneExpiredEpgInMemory()
+        adapter.updateEpgOnly(epgMap)
         adapter.setActiveIndex(currentChannelIndex)
         focusInRecycler(recyclerView, currentChannelIndex)
         if (useExtendedEpg) {
             updateSideEpgBox(currentChannelIndex)
         }
+        loadBouquetEpgFromCacheAndNetwork()
     }
 
     private fun moveSideSelection(delta: Int) {
@@ -1093,6 +1197,8 @@ class MainActivity : AppCompatActivity() {
         sideOverlayContainer.visibility = View.GONE
         epgOverlay.visibility = View.VISIBLE
         focusedEpgIndex = currentChannelIndex
+        pruneExpiredEpgInMemory()
+        epgChannelAdapter.updateEpgOnly(epgMap)
         epgChannelAdapter.setActiveIndex(currentChannelIndex)
         focusInRecycler(epgChannelRecycler, currentChannelIndex)
         updateEpgDetailPane(currentChannelIndex)
@@ -1163,6 +1269,9 @@ class MainActivity : AppCompatActivity() {
     private fun switchToSatellite(newIp: String) {
         if (newIp.isBlank()) return
         satIp = newIp.trim()
+        currentPlayingSref = null
+        lastWarnedRemoteSref = null
+        remoteWarningText.visibility = View.GONE
         bouquets = emptyList()
         epgMap = mutableMapOf()
         sideOverlayContainer.visibility = View.GONE
@@ -1300,7 +1409,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // Numeric keys (0-9 and numpad 0-9) for direct channel selection
         val digit = when (keyCode) {
             in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> keyCode - KeyEvent.KEYCODE_0
             in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> keyCode - KeyEvent.KEYCODE_NUMPAD_0
@@ -1311,7 +1419,6 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        // Confirm numeric input immediately on OK / ENTER
         if (numberBuffer.isNotEmpty() &&
             (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
         ) {
@@ -1319,13 +1426,11 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        // GREEN button (or AUDIO button): Cycle audio tracks manually
         if (keyCode == KeyEvent.KEYCODE_PROG_GREEN || keyCode == KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK) {
             cycleAudioTrack()
             return true
         }
 
-        // RED button (or MENU / SETTINGS): Satellite IP selection and settings
         if (keyCode == KeyEvent.KEYCODE_PROG_RED ||
             keyCode == KeyEvent.KEYCODE_MENU ||
             keyCode == KeyEvent.KEYCODE_SETTINGS
@@ -1334,7 +1439,6 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        // YELLOW button (or GUIDE): Fullscreen vertical EPG overview
         if (keyCode == KeyEvent.KEYCODE_PROG_YELLOW || keyCode == KeyEvent.KEYCODE_GUIDE) {
             if (epgOverlay.visibility == View.VISIBLE) {
                 epgOverlay.visibility = View.GONE
@@ -1413,7 +1517,10 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             KeyEvent.KEYCODE_BACK -> {
-                if (numberBuffer.isNotEmpty()) {
+                if (remoteWarningText.visibility == View.VISIBLE) {
+                    remoteWarningText.visibility = View.GONE
+                    true
+                } else if (numberBuffer.isNotEmpty()) {
                     uiHandler.removeCallbacks(commitNumberRunnable)
                     numberBuffer.clear()
                     numberInputText.visibility = View.GONE
@@ -1439,12 +1546,21 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         playJob?.cancel()
+        remoteMonitorJob?.cancel()
         mediaPlayer.stop()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (bouquets.isNotEmpty()) {
+            startRemoteSwitchMonitor()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         uiHandler.removeCallbacks(hideOsdRunnable)
+        uiHandler.removeCallbacks(hideWarningRunnable)
         uiHandler.removeCallbacks(commitNumberRunnable)
         scope.cancel()
         mediaPlayer.detachViews()
