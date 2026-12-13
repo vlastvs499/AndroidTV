@@ -2,6 +2,9 @@ package cz.satstream
 
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -23,10 +26,13 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CoroutineScope
@@ -42,6 +48,11 @@ import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -55,12 +66,14 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_ZAP = "use_zap"
         private const val KEY_HW_DEC = "use_hw_decoder"
         private const val KEY_EXTENDED_EPG = "use_extended_epg"
+        private const val KEY_DEFAULT_IP = "default_sat_ip"
         private const val IP_MAREK = "192.168.1.110"
         private const val IP_MARCI = "192.168.1.130"
-        private const val DEFAULT_IP = IP_MAREK
+        private const val DEFAULT_IP = IP_MARCI
         private const val STREAM_CACHE_MS = 750
         private const val AUDIO_LANG_PREF = "ces,cze,cs,slk,slo,sk"
         private const val OK_LONG_PRESS_MS = 550L
+        private const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/vlastvs499/AndroidTV/releases/latest"
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -172,7 +185,7 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        satIp = DEFAULT_IP
+        satIp = prefs.getString(KEY_DEFAULT_IP, DEFAULT_IP) ?: DEFAULT_IP
         useZap = prefs.getBoolean(KEY_ZAP, true)
         useHwDecoder = prefs.getBoolean(KEY_HW_DEC, false)
         useExtendedEpg = prefs.getBoolean(KEY_EXTENDED_EPG, true)
@@ -1341,6 +1354,178 @@ class MainActivity : AppCompatActivity() {
         uiHandler.postDelayed(hideOsdRunnable, 6500L)
     }
 
+    private fun getCurrentVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.3"
+        } catch (_: Exception) {
+            "2.3"
+        }
+    }
+
+    private fun getCurrentVersionCode(): Long {
+        return try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+        } catch (_: Exception) {
+            14L
+        }
+    }
+
+    private fun checkGithubUpdate() {
+        showStatus("Kontroluji aktualizace na GitHubu...")
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val conn = (URL(GITHUB_LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8000
+                        readTimeout = 10000
+                        setRequestProperty("Accept", "application/vnd.github+json")
+                        setRequestProperty("User-Agent", "SatStreamTV")
+                    }
+                    try {
+                        if (conn.responseCode != 200) {
+                            throw RuntimeException("HTTP ${conn.responseCode}")
+                        }
+                        val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        val json = JSONObject(body)
+                        val tag = json.optString("tag_name", "").trim()
+                        val relBody = json.optString("body", "")
+                        val remoteCode = Regex("versionCode=(\\d+)").find(relBody)?.groupValues?.get(1)?.toLongOrNull() ?: -1L
+                        val assets = json.optJSONArray("assets")
+                        var apkUrl: String? = null
+                        if (assets != null) {
+                            for (i in 0 until assets.length()) {
+                                val a = assets.getJSONObject(i)
+                                val name = a.optString("name", "")
+                                if (name.endsWith(".apk", ignoreCase = true)) {
+                                    apkUrl = a.optString("browser_download_url", "")
+                                    break
+                                }
+                            }
+                        }
+                        Triple(tag, remoteCode, apkUrl)
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+                showStatus(null)
+                val (tag, remoteCode, apkUrl) = result
+                if (apkUrl.isNullOrBlank()) {
+                    Toast.makeText(this@MainActivity, "Na GitHubu zatím není publikované APK", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                val localCode = getCurrentVersionCode()
+                val localTag = "v${getCurrentVersionName()}"
+                val isNewer = if (remoteCode > 0) remoteCode > localCode else tag != localTag
+
+                val msg = if (isNewer) {
+                    "K dispozici je nová verze $tag (aktuální: $localTag).\nChceš stáhnout a nainstalovat aktualizaci?"
+                } else {
+                    "Máš nejnovější verzi ($localTag).\nChceš přesto znovu stáhnout a přeinstalovat $tag?"
+                }
+
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Aktualizace z GitHubu")
+                    .setMessage(msg)
+                    .setPositiveButton("Stáhnout a instalovat") { _, _ ->
+                        downloadAndInstallApk(apkUrl, tag)
+                    }
+                    .setNegativeButton("Zavřít", null)
+                    .show()
+            } catch (e: Exception) {
+                showStatus(null)
+                Toast.makeText(this@MainActivity, "Chyba kontroly GitHubu: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun downloadAndInstallApk(apkUrl: String, tag: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this)
+                .setTitle("Povolit instalaci aktualizací")
+                .setMessage("Pro instalaci z GitHubu je potřeba jednou povolit 'Instalovat neznámé aplikace' pro SatStream TV. Otevřít nastavení?")
+                .setPositiveButton("Otevřít nastavení") { _, _ ->
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(intent)
+                    } catch (_: Exception) {
+                        Toast.makeText(this, "Otevři Nastavení -> Aplikace -> SatStream TV", Toast.LENGTH_LONG).show()
+                    }
+                }
+                .setNegativeButton("Zrušit", null)
+                .show()
+            return
+        }
+
+        showStatus("Stahuji $tag ...")
+        scope.launch {
+            try {
+                val apkFile = withContext(Dispatchers.IO) {
+                    val outFile = File(cacheDir, "SatStreamTV-update.apk")
+                    if (outFile.exists()) outFile.delete()
+                    val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 10000
+                        readTimeout = 30000
+                        instanceFollowRedirects = true
+                        setRequestProperty("User-Agent", "SatStreamTV")
+                    }
+                    try {
+                        if (conn.responseCode != 200) {
+                            throw RuntimeException("HTTP ${conn.responseCode}")
+                        }
+                        val total = conn.contentLengthLong
+                        var downloaded = 0L
+                        var lastPct = -1
+                        conn.inputStream.use { input ->
+                            FileOutputStream(outFile).use { output ->
+                                val buf = ByteArray(16384)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    output.write(buf, 0, n)
+                                    downloaded += n
+                                    if (total > 0) {
+                                        val pct = ((downloaded * 100L) / total).toInt()
+                                        if (pct != lastPct && pct % 5 == 0) {
+                                            lastPct = pct
+                                            withContext(Dispatchers.Main) {
+                                                showStatus("Stahuji $tag ... $pct %")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                    outFile
+                }
+
+                showStatus(null)
+                val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", apkFile)
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(installIntent)
+            } catch (e: Exception) {
+                showStatus(null)
+                Toast.makeText(this@MainActivity, "Chyba stahování: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun switchToSatellite(newIp: String) {
         if (newIp.isBlank()) return
         stopSideAutoScroll()
@@ -1464,14 +1649,68 @@ class MainActivity : AppCompatActivity() {
         container.addView(hwCheck)
         container.addView(extEpgCheck)
 
+        // Default startup IP selector at the bottom of Menu
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedDefaultIp = prefs.getString(KEY_DEFAULT_IP, DEFAULT_IP) ?: DEFAULT_IP
+
+        val defIpLabel = TextView(this).apply {
+            text = "Výchozí IP při spuštění aplikace:"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        container.addView(defIpLabel)
+
+        val defIpGroup = RadioGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val rbMarci = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = ".130 Marci"
+            setPadding(0, 0, dp(16), 0)
+        }
+        val rbMarek = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = ".110 Marek"
+        }
+        defIpGroup.addView(rbMarci)
+        defIpGroup.addView(rbMarek)
+        defIpGroup.check(if (savedDefaultIp == IP_MAREK) rbMarek.id else rbMarci.id)
+        container.addView(defIpGroup)
+
+        val currentVerName = getCurrentVersionName()
+        val btnUpdate = Button(this).apply {
+            text = "Aktualizovat z GitHubu (v$currentVerName)"
+            isAllCaps = false
+            textSize = 15f
+            setOnClickListener {
+                dialogRef?.dismiss()
+                checkGithubUpdate()
+            }
+        }
+        container.addView(
+            btnUpdate,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
+        )
+
+        val scrollWrapper = ScrollView(this).apply {
+            addView(container)
+        }
+
         dialogRef = AlertDialog.Builder(this)
             .setTitle("Menu – Satelit, Zvuk a Nastavení")
-            .setView(container)
+            .setView(scrollWrapper)
             .setPositiveButton("Uložit") { _, _ ->
                 val newIp = ipInput.text.toString().trim()
                 val newZap = zapCheck.isChecked
                 val newHw = hwCheck.isChecked
                 val newExtEpg = extEpgCheck.isChecked
+                val chosenDefaultIp = if (defIpGroup.checkedRadioButtonId == rbMarek.id) IP_MAREK else IP_MARCI
 
                 val ipChanged = newIp.isNotEmpty() && newIp != satIp
                 val hwChanged = newHw != useHwDecoder
@@ -1485,6 +1724,7 @@ class MainActivity : AppCompatActivity() {
                     .putBoolean(KEY_ZAP, useZap)
                     .putBoolean(KEY_HW_DEC, useHwDecoder)
                     .putBoolean(KEY_EXTENDED_EPG, useExtendedEpg)
+                    .putString(KEY_DEFAULT_IP, chosenDefaultIp)
                     .apply()
 
                 sideOverlayContainer.visibility = View.GONE
