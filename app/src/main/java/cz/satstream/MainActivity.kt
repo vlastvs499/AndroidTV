@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var osdSatInfo: TextView
     private lateinit var osdNowTitle: TextView
     private lateinit var osdNowTime: TextView
+    private lateinit var osdCurrentTime: TextView
     private lateinit var osdProgress: ProgressBar
     private lateinit var osdNextList: TextView
 
@@ -132,6 +133,17 @@ class MainActivity : AppCompatActivity() {
     private var lastLocalTuneTimeMs: Long = 0L
     private var lastWarnedRemoteSref: String? = null
 
+    // Software auto-repeat for smooth continuous scrolling in side channel list
+    private var sideScrollDelta: Int = 0
+    private val sideScrollRepeatRunnable = object : Runnable {
+        override fun run() {
+            if (sideScrollDelta != 0 && sideOverlayContainer.visibility == View.VISIBLE) {
+                moveSideSelection(sideScrollDelta)
+                uiHandler.postDelayed(this, 110L)
+            }
+        }
+    }
+
     private val hideOsdRunnable = Runnable {
         osdPanel.visibility = View.GONE
     }
@@ -158,6 +170,11 @@ class MainActivity : AppCompatActivity() {
         initVlc()
         loadData()
         startRemoteSwitchMonitor()
+    }
+
+    private fun stopSideAutoScroll() {
+        sideScrollDelta = 0
+        uiHandler.removeCallbacks(sideScrollRepeatRunnable)
     }
 
     private fun satLabel(ip: String): String {
@@ -250,6 +267,7 @@ class MainActivity : AppCompatActivity() {
 
         adapter = ChannelAdapter(
             onSelect = { index ->
+                stopSideAutoScroll()
                 currentChannelIndex = index
                 sideOverlayContainer.visibility = View.GONE
                 playCurrentChannel()
@@ -492,7 +510,7 @@ class MainActivity : AppCompatActivity() {
         val nowRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(0, dp(4), 0, dp(6))
         }
         osdNowTitle = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -500,13 +518,29 @@ class MainActivity : AppCompatActivity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+
+        val timeRightCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            setPadding(dp(16), 0, 0, 0)
+        }
         osdNowTime = TextView(this).apply {
             setTextColor(0xFFB0BEC5.toInt())
             textSize = 16f
-            setPadding(dp(16), 0, 0, 0)
+            gravity = Gravity.END
         }
+        osdCurrentTime = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 32f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.END
+            setPadding(0, dp(2), 0, 0)
+        }
+        timeRightCol.addView(osdNowTime)
+        timeRightCol.addView(osdCurrentTime)
+
         nowRow.addView(osdNowTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        nowRow.addView(osdNowTime)
+        nowRow.addView(timeRightCol)
         osdPanel.addView(nowRow)
 
         osdProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -660,6 +694,7 @@ class MainActivity : AppCompatActivity() {
         val targetIdx = num - 1
         if (targetIdx in bouquet.channels.indices) {
             currentChannelIndex = targetIdx
+            stopSideAutoScroll()
             sideOverlayContainer.visibility = View.GONE
             epgOverlay.visibility = View.GONE
             playCurrentChannel()
@@ -1139,6 +1174,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun switchBouquet(delta: Int, forEpgOverlay: Boolean = false) {
         if (bouquets.isEmpty()) return
+        stopSideAutoScroll()
         currentBouquetIndex = (currentBouquetIndex + delta + bouquets.size) % bouquets.size
         currentChannelIndex = 0
         focusedEpgIndex = 0
@@ -1193,6 +1229,7 @@ class MainActivity : AppCompatActivity() {
             loadData()
             return
         }
+        stopSideAutoScroll()
         osdPanel.visibility = View.GONE
         sideOverlayContainer.visibility = View.GONE
         epgOverlay.visibility = View.VISIBLE
@@ -1229,6 +1266,7 @@ class MainActivity : AppCompatActivity() {
 
         osdChannelName.text = "${currentChannelIndex + 1}. ${channel.name}"
         osdSatInfo.text = satLabel(satIp)
+        osdCurrentTime.text = timeFmt.format(Date())
 
         val now = epg?.now
         if (now != null) {
@@ -1268,6 +1306,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun switchToSatellite(newIp: String) {
         if (newIp.isBlank()) return
+        stopSideAutoScroll()
         satIp = newIp.trim()
         currentPlayingSref = null
         lastWarnedRemoteSref = null
@@ -1282,6 +1321,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showIpAndSettingsDialog() {
+        stopSideAutoScroll()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(8))
@@ -1408,6 +1448,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            stopSideAutoScroll()
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val digit = when (keyCode) {
             in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> keyCode - KeyEvent.KEYCODE_0
@@ -1469,11 +1516,21 @@ class MainActivity : AppCompatActivity() {
         if (sideOverlayContainer.visibility == View.VISIBLE) {
             return when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP -> {
-                    moveSideSelection(-1)
+                    if (event == null || event.repeatCount == 0) {
+                        moveSideSelection(-1)
+                        sideScrollDelta = -1
+                        uiHandler.removeCallbacks(sideScrollRepeatRunnable)
+                        uiHandler.postDelayed(sideScrollRepeatRunnable, 280L)
+                    }
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    moveSideSelection(1)
+                    if (event == null || event.repeatCount == 0) {
+                        moveSideSelection(1)
+                        sideScrollDelta = 1
+                        uiHandler.removeCallbacks(sideScrollRepeatRunnable)
+                        uiHandler.postDelayed(sideScrollRepeatRunnable, 280L)
+                    }
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
@@ -1485,6 +1542,7 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 KeyEvent.KEYCODE_BACK -> {
+                    stopSideAutoScroll()
                     sideOverlayContainer.visibility = View.GONE
                     true
                 }
@@ -1545,6 +1603,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        stopSideAutoScroll()
         playJob?.cancel()
         remoteMonitorJob?.cancel()
         mediaPlayer.stop()
@@ -1559,6 +1618,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopSideAutoScroll()
         uiHandler.removeCallbacks(hideOsdRunnable)
         uiHandler.removeCallbacks(hideWarningRunnable)
         uiHandler.removeCallbacks(commitNumberRunnable)
