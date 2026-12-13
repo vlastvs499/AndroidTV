@@ -60,6 +60,7 @@ class MainActivity : AppCompatActivity() {
         private const val DEFAULT_IP = IP_MAREK
         private const val STREAM_CACHE_MS = 750
         private const val AUDIO_LANG_PREF = "ces,cze,cs,slk,slo,sk"
+        private const val OK_LONG_PRESS_MS = 550L
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -89,7 +90,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sideEpgListContainer: LinearLayout
     private var focusedSideIndex: Int = 0
 
-    // Fullscreen Two-Column EPG Overlay (Yellow button)
+    // Fullscreen Two-Column EPG Overlay (Long-press OK or Yellow button)
     private lateinit var epgOverlay: LinearLayout
     private lateinit var epgOverlayTitle: TextView
     private lateinit var epgChannelRecycler: RecyclerView
@@ -133,6 +134,16 @@ class MainActivity : AppCompatActivity() {
     private var lastLocalTuneTimeMs: Long = 0L
     private var lastWarnedRemoteSref: String? = null
 
+    // Long-press OK detection for opening fullscreen EPG
+    private var okDownInPlayback: Boolean = false
+    private var okLongPressTriggered: Boolean = false
+    private val okLongPressRunnable = Runnable {
+        if (okDownInPlayback) {
+            okLongPressTriggered = true
+            openEpgOverview()
+        }
+    }
+
     // Software auto-repeat for smooth continuous scrolling in side channel list
     private var sideScrollDelta: Int = 0
     private val sideScrollRepeatRunnable = object : Runnable {
@@ -175,6 +186,12 @@ class MainActivity : AppCompatActivity() {
     private fun stopSideAutoScroll() {
         sideScrollDelta = 0
         uiHandler.removeCallbacks(sideScrollRepeatRunnable)
+    }
+
+    private fun cancelOkLongPress() {
+        okDownInPlayback = false
+        okLongPressTriggered = false
+        uiHandler.removeCallbacks(okLongPressRunnable)
     }
 
     private fun satLabel(ip: String): String {
@@ -296,7 +313,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         val hintText = TextView(this).apply {
-            text = "◄ ► Buket | ŽLUTÉ EPG | ČERVENÉ IP | ZELENÉ Zvuk"
+            text = "◄ ► Buket | MENU IP a Zvuk | Dlouhé OK EPG"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 12f
             setPadding(dp(8), dp(8), dp(8), 0)
@@ -352,7 +369,7 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // 2) Fullscreen Two-Column Vertical EPG Overlay (Yellow Button)
+        // 2) Fullscreen Two-Column Vertical EPG Overlay (Long-press OK or Yellow Button)
         epgOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xF50B0F14.toInt())
@@ -453,7 +470,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         val epgHint = TextView(this).apply {
-            text = "▲ ▼ Výběr stanice  |  ◄ ► Změna buketu  |  OK Přepnout  |  ZPĚT / ŽLUTÉ Zavřít"
+            text = "▲ ▼ Výběr stanice  |  ◄ ► Změna buketu  |  OK Přepnout  |  ZPĚT Zavřít"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 13f
             setPadding(dp(6), dp(10), dp(6), 0)
@@ -468,7 +485,7 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // 3) Bottom OSD Info Bar (OK button)
+        // 3) Bottom OSD Info Bar (Short OK button)
         osdPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -670,6 +687,28 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "Zvuk: ${nextTrack.name}", Toast.LENGTH_SHORT).show()
     }
 
+    private fun showAudioTrackPickerDialog() {
+        val tracks = mediaPlayer.audioTracks?.filter { it.id != -1 } ?: emptyList()
+        if (tracks.isEmpty()) {
+            Toast.makeText(this, "Žádné dostupné zvukové stopy", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val currentId = mediaPlayer.audioTrack
+        val labels = tracks.map { t ->
+            if (t.id == currentId) "● ${t.name}" else t.name
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Výběr zvukové stopy")
+            .setItems(labels) { _, which ->
+                val chosen = tracks[which]
+                mediaPlayer.setAudioTrack(chosen.id)
+                Toast.makeText(this, "Zvuk: ${chosen.name}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Zavřít", null)
+            .show()
+    }
+
     private fun handleDigitKey(digit: Int) {
         if (bouquets.isEmpty()) return
         if (numberBuffer.length >= 4) {
@@ -703,7 +742,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Immediately advance any finished shows in memory before network refresh completes
     private fun pruneExpiredEpgInMemory() {
         val nowSec = System.currentTimeMillis() / 1000L
         val updated = mutableMapOf<String, ChannelEpg>()
@@ -995,7 +1033,7 @@ class MainActivity : AppCompatActivity() {
                     Pair(bList, curRef)
                 }
                 if (loaded.isEmpty()) {
-                    showStatus("Nenalezeny žádné kanály na ${satFullLabel(satIp)} (ČERVENÉ / MENU = výběr IP)")
+                    showStatus("Nenalezeny žádné kanály na ${satFullLabel(satIp)} (MENU = výběr IP)")
                     return@launch
                 }
                 bouquets = loaded
@@ -1031,7 +1069,7 @@ class MainActivity : AppCompatActivity() {
                 refreshBouquetUi()
                 playCurrentChannel(skipZap = alreadyTuned)
             } catch (e: Exception) {
-                showStatus("Chyba připojení k ${satFullLabel(satIp)}: ${e.message}\n(Stiskněte ČERVENÉ nebo MENU pro výběr IP)")
+                showStatus("Chyba připojení k ${satFullLabel(satIp)}: ${e.message}\n(Stiskněte MENU pro výběr IP)")
             }
         }
     }
@@ -1202,7 +1240,6 @@ class MainActivity : AppCompatActivity() {
         sideEpgPanel.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
         focusedSideIndex = currentChannelIndex
 
-        // Immediately advance any expired shows in memory, then fetch fresh EPG for the whole bouquet
         pruneExpiredEpgInMemory()
         adapter.updateEpgOnly(epgMap)
         adapter.setActiveIndex(currentChannelIndex)
@@ -1322,13 +1359,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun showIpAndSettingsDialog() {
         stopSideAutoScroll()
+        cancelOkLongPress()
+
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(8))
         }
 
+        // 1) Clickable Satellite IP Selection (first in Menu)
         val quickLabel = TextView(this).apply {
-            text = "Rychlý výběr satelitu:"
+            text = "Výběr satelitu (IP):"
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setPadding(0, 0, 0, dp(8))
@@ -1337,7 +1377,7 @@ class MainActivity : AppCompatActivity() {
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, 0, 0, dp(10))
         }
 
         var dialogRef: AlertDialog? = null
@@ -1367,6 +1407,28 @@ class MainActivity : AppCompatActivity() {
             marginStart = dp(8)
         })
         container.addView(btnRow)
+
+        // 2) Clickable Audio Track / Language Selection (right under IP)
+        val tracks = mediaPlayer.audioTracks?.filter { it.id != -1 } ?: emptyList()
+        val currentTrackName = tracks.firstOrNull { it.id == mediaPlayer.audioTrack }?.name ?: "Výchozí"
+        val btnAudio = Button(this).apply {
+            text = "Zvuková stopa (jazyk): $currentTrackName"
+            isAllCaps = false
+            textSize = 15f
+            setOnClickListener {
+                dialogRef?.dismiss()
+                showAudioTrackPickerDialog()
+            }
+        }
+        container.addView(
+            btnAudio,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(12)
+            }
+        )
 
         val ipLabel = TextView(this).apply {
             text = "Jiná IP adresa (porty 80 a 8001 zůstávají stejné):"
@@ -1403,7 +1465,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(extEpgCheck)
 
         dialogRef = AlertDialog.Builder(this)
-            .setTitle("Výběr satelitu a nastavení")
+            .setTitle("Menu – Satelit, Zvuk a Nastavení")
             .setView(container)
             .setPositiveButton("Uložit") { _, _ ->
                 val newIp = ipInput.text.toString().trim()
@@ -1451,6 +1513,29 @@ class MainActivity : AppCompatActivity() {
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             stopSideAutoScroll()
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+            if (okDownInPlayback) {
+                uiHandler.removeCallbacks(okLongPressRunnable)
+                val wasLong = okLongPressTriggered
+                okDownInPlayback = false
+                okLongPressTriggered = false
+                if (!wasLong &&
+                    sideOverlayContainer.visibility != View.VISIBLE &&
+                    epgOverlay.visibility != View.VISIBLE &&
+                    numberBuffer.isEmpty()
+                ) {
+                    if (osdPanel.visibility == View.VISIBLE) {
+                        osdPanel.visibility = View.GONE
+                    } else {
+                        val chRef = bouquets.getOrNull(currentBouquetIndex)
+                            ?.channels?.getOrNull(currentChannelIndex)?.sref
+                        if (chRef != null) refreshCurrentChannelEpg(chRef)
+                        showOsd()
+                    }
+                }
+                return true
+            }
         }
         return super.onKeyUp(keyCode, event)
     }
@@ -1551,7 +1636,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         return when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_INFO -> {
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                if (event == null || event.repeatCount == 0) {
+                    okDownInPlayback = true
+                    okLongPressTriggered = false
+                    uiHandler.removeCallbacks(okLongPressRunnable)
+                    uiHandler.postDelayed(okLongPressRunnable, OK_LONG_PRESS_MS)
+                }
+                true
+            }
+            KeyEvent.KEYCODE_INFO -> {
                 if (osdPanel.visibility == View.VISIBLE) {
                     osdPanel.visibility = View.GONE
                 } else {
@@ -1604,6 +1698,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         stopSideAutoScroll()
+        cancelOkLongPress()
         playJob?.cancel()
         remoteMonitorJob?.cancel()
         mediaPlayer.stop()
@@ -1619,6 +1714,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         stopSideAutoScroll()
+        cancelOkLongPress()
         uiHandler.removeCallbacks(hideOsdRunnable)
         uiHandler.removeCallbacks(hideWarningRunnable)
         uiHandler.removeCallbacks(commitNumberRunnable)
