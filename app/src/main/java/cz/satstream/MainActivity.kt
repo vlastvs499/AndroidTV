@@ -1357,9 +1357,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.4"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.5"
         } catch (_: Exception) {
-            "2.4"
+            "2.5"
         }
     }
 
@@ -1373,7 +1373,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            15L
+            16L
         }
     }
 
@@ -2028,6 +2028,7 @@ class MainActivity : AppCompatActivity() {
         inner class VH(
             val container: LinearLayout,
             val title: TextView,
+            val endTimeText: TextView,
             val epgText: TextView,
             val bar: ProgressBar
         ) : RecyclerView.ViewHolder(container)
@@ -2060,6 +2061,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            val topRow = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             val title = TextView(parent.context).apply {
                 setTextColor(Color.WHITE)
                 textSize = 17f
@@ -2067,6 +2072,16 @@ class MainActivity : AppCompatActivity() {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
+            val endTimeText = TextView(parent.context).apply {
+                setTextColor(0xFFFFD54F.toInt())
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(8), 0, 0, 0)
+                maxLines = 1
+            }
+            topRow.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            topRow.addView(endTimeText)
+
             val epgText = TextView(parent.context).apply {
                 setTextColor(0xFFCFD8DC.toInt())
                 textSize = 13f
@@ -2077,13 +2092,13 @@ class MainActivity : AppCompatActivity() {
                 max = 100
             }
 
-            box.addView(title)
+            box.addView(topRow)
             box.addView(epgText)
             box.addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(4)).apply {
                 topMargin = dp(3)
             })
 
-            return VH(box, title, epgText, bar)
+            return VH(box, title, endTimeText, epgText, bar)
         }
 
         override fun onBindViewHolder(holder: VH, position: Int) {
@@ -2119,10 +2134,14 @@ class MainActivity : AppCompatActivity() {
 
             val nowEv = epg[ch.sref]?.now
             if (nowEv != null) {
+                holder.endTimeText.text = "do: ${timeFmt.format(Date(nowEv.endSec * 1000L))}"
+                holder.endTimeText.visibility = View.VISIBLE
                 holder.epgText.text = nowEv.title
                 holder.bar.progress = nowEv.progress
                 holder.bar.visibility = View.VISIBLE
             } else {
+                holder.endTimeText.text = ""
+                holder.endTimeText.visibility = View.GONE
                 holder.epgText.text = ""
                 holder.bar.visibility = View.GONE
             }
