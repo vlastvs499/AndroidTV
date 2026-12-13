@@ -20,6 +20,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -1356,9 +1357,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.3"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.4"
         } catch (_: Exception) {
-            "2.3"
+            "2.4"
         }
     }
 
@@ -1372,7 +1373,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            14L
+            15L
         }
     }
 
@@ -1597,6 +1598,7 @@ class MainActivity : AppCompatActivity() {
         val tracks = mediaPlayer.audioTracks?.filter { it.id != -1 } ?: emptyList()
         val currentTrackName = tracks.firstOrNull { it.id == mediaPlayer.audioTrack }?.name ?: "Výchozí"
         val btnAudio = Button(this).apply {
+            id = View.generateViewId()
             text = "Zvuková stopa (jazyk): $currentTrackName"
             isAllCaps = false
             textSize = 15f
@@ -1619,16 +1621,38 @@ class MainActivity : AppCompatActivity() {
             text = "Jiná IP adresa (porty 80 a 8001 zůstávají stejné):"
             textSize = 14f
         }
-        val ipInput = EditText(this).apply {
-            setText(satIp)
-            setSelection(text.length)
-            setSingleLine(true)
-        }
-
         val zapCheck = CheckBox(this).apply {
+            id = View.generateViewId()
             text = "Přepínat kanál na satelitu (Zap před streamem)"
             isChecked = useZap
             setPadding(0, dp(10), 0, dp(6))
+        }
+        val ipInput = EditText(this).apply {
+            id = View.generateViewId()
+            setText(satIp)
+            setSelection(text.length)
+            setSingleLine(true)
+            nextFocusUpId = btnAudio.id
+            nextFocusDownId = zapCheck.id
+            setOnKeyListener { v, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.hideSoftInputFromWindow(v.windowToken, 0)
+                            zapCheck.requestFocus()
+                            return@setOnKeyListener true
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.hideSoftInputFromWindow(v.windowToken, 0)
+                            btnAudio.requestFocus()
+                            return@setOnKeyListener true
+                        }
+                    }
+                }
+                false
+            }
         }
 
         val hwCheck = CheckBox(this).apply {
