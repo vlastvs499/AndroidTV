@@ -69,7 +69,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_EXTENDED_EPG = "use_extended_epg"
         private const val KEY_EPG_DETAIL = "use_epg_detail"
         private const val EPG_CACHE_TTL_MS = 10L * 60L * 60L * 1000L
-        private const val SIDE_INACTIVITY_MS = 20_000L
+        private const val SIDE_INACTIVITY_MS = 25_000L
         private const val KEY_DEFAULT_IP = "default_sat_ip"
         private const val IP_MAREK = "192.168.1.110"
         private const val IP_MARCI = "192.168.1.130"
@@ -89,6 +89,7 @@ class MainActivity : AppCompatActivity() {
     private var bouquetEpgJob: Job? = null
     private var focusedEpgJob: Job? = null
     private var sideEpgJob: Job? = null
+    private var detailScrollJob: Job? = null
     private var remoteMonitorJob: Job? = null
 
     private lateinit var libVLC: LibVLC
@@ -203,6 +204,7 @@ class MainActivity : AppCompatActivity() {
     private fun closeSideOverlay() {
         stopSideAutoScroll()
         cancelSideInactivityTimer()
+        detailScrollJob?.cancel()
         sideInEpgPane = false
         sideOverlayContainer.visibility = View.GONE
     }
@@ -990,6 +992,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderSideEpgDetail(ev: EpgEvent?) {
+        detailScrollJob?.cancel()
         if (!useExtendedEpg || !useEpgDetail) {
             sideDetailPanel.visibility = View.GONE
             return
@@ -998,6 +1001,7 @@ class MainActivity : AppCompatActivity() {
         if (ev == null) {
             sideDetailTitle.text = "Detail pořadu"
             sideDetailText.text = "Žádné informace o pořadu."
+            sideDetailScroll.scrollTo(0, 0)
             return
         }
         val startStr = timeFmt.format(Date(ev.beginSec * 1000L))
@@ -1009,6 +1013,25 @@ class MainActivity : AppCompatActivity() {
             "Podrobný popis pořadu není v EPG k dispozici."
         }
         sideDetailScroll.scrollTo(0, 0)
+
+        if (ev.description.isNotBlank()) {
+            detailScrollJob = scope.launch {
+                delay(400L)
+                while (sideOverlayContainer.visibility == View.VISIBLE && sideDetailPanel.visibility == View.VISIBLE) {
+                    val maxScroll = sideDetailText.height - sideDetailScroll.height
+                    if (maxScroll <= 4) break
+                    delay(3000L)
+                    var y = 0
+                    while (y < maxScroll && sideOverlayContainer.visibility == View.VISIBLE) {
+                        y = (y + 2).coerceAtMost(maxScroll)
+                        sideDetailScroll.scrollTo(0, y)
+                        delay(55L)
+                    }
+                    delay(3000L)
+                    sideDetailScroll.scrollTo(0, 0)
+                }
+            }
+        }
     }
 
     private fun updateEpgDetailPane(index: Int) {
@@ -1231,7 +1254,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 showStatus(null)
-                loadBouquetEpgFromCacheAndNetwork()
+                loadBouquetEpgFromCacheAndNetwork(networkDelayMs = 60_000L)
                 refreshBouquetUi()
                 playCurrentChannel(skipZap = alreadyTuned)
             } catch (e: Exception) {
@@ -1240,7 +1263,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadBouquetEpgFromCacheAndNetwork(forceRefresh: Boolean = false) {
+    private fun loadBouquetEpgFromCacheAndNetwork(
+        forceRefresh: Boolean = false,
+        networkDelayMs: Long = 0L
+    ) {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         bouquetEpgJob?.cancel()
         bouquetEpgJob = scope.launch {
@@ -1271,6 +1297,10 @@ class MainActivity : AppCompatActivity() {
 
             if (cacheIsFresh && !forceRefresh) {
                 return@launch
+            }
+
+            if (networkDelayMs > 0L && !forceRefresh) {
+                delay(networkDelayMs)
             }
 
             try {
@@ -1554,9 +1584,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.8"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.9"
         } catch (_: Exception) {
-            "2.8"
+            "2.9"
         }
     }
 
@@ -1570,7 +1600,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            19L
+            20L
         }
     }
 
@@ -2246,6 +2276,7 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         stopSideAutoScroll()
         cancelSideInactivityTimer()
+        detailScrollJob?.cancel()
         cancelOkLongPress()
         playJob?.cancel()
         remoteMonitorJob?.cancel()
@@ -2263,6 +2294,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         stopSideAutoScroll()
         cancelSideInactivityTimer()
+        detailScrollJob?.cancel()
         cancelOkLongPress()
         uiHandler.removeCallbacks(hideOsdRunnable)
         uiHandler.removeCallbacks(hideWarningRunnable)
