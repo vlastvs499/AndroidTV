@@ -45,8 +45,9 @@ object EnigmaApi {
     private fun httpGet(urlStr: String, readTimeoutMs: Int = 10000): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 5000
+            connectTimeout = 3000
             readTimeout = readTimeoutMs
+            setRequestProperty("Connection", "close")
         }
         try {
             if (conn.responseCode != 200) {
@@ -58,9 +59,15 @@ object EnigmaApi {
         }
     }
 
-    fun zap(ip: String, channelRef: String) {
+    fun zap(ip: String, channelRef: String): Boolean {
         val encodedRef = URLEncoder.encode(channelRef, "UTF-8")
-        httpGet("http://$ip/api/zap?sRef=$encodedRef", readTimeoutMs = 5000)
+        val body = httpGet("http://$ip/api/zap?sRef=$encodedRef", readTimeoutMs = 4000)
+        return try {
+            val root = JSONObject(body)
+            root.optBoolean("result", true)
+        } catch (_: Exception) {
+            true
+        }
     }
 
     fun fetchCurrentServiceRef(ip: String): String? {

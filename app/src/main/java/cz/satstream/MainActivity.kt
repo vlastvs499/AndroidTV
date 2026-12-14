@@ -71,7 +71,7 @@ class MainActivity : AppCompatActivity() {
         private const val IP_MAREK = "192.168.1.110"
         private const val IP_MARCI = "192.168.1.130"
         private const val DEFAULT_IP = IP_MARCI
-        private const val STREAM_CACHE_MS = 750
+        private const val STREAM_CACHE_MS = 350
         private const val AUDIO_LANG_PREF = "ces,cze,cs,slk,slo,sk"
         private const val OK_LONG_PRESS_MS = 550L
         private const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/vlastvs499/AndroidTV/releases/latest"
@@ -1182,22 +1182,41 @@ class MainActivity : AppCompatActivity() {
         adapter.setActiveIndex(currentChannelIndex)
         epgChannelAdapter.setActiveIndex(currentChannelIndex)
         showOsd()
-        refreshCurrentChannelEpg(channel.sref)
 
+        // Cancel competing OpenWebif EPG requests so zap is never queued behind them
+        channelEpgJob?.cancel()
+        sideEpgJob?.cancel()
+        focusedEpgJob?.cancel()
         playJob?.cancel()
-        mediaPlayer.stop()
 
         playJob = scope.launch {
             if (useZap && !skipZap) {
                 showStatus("Přepínám na ${channel.name}...")
+            }
+
+            // Stop previous stream off the UI thread so Enigma2 releases the tuner cleanly
+            withContext(Dispatchers.IO) {
                 try {
-                    withContext(Dispatchers.IO) {
-                        EnigmaApi.zap(satIp, channel.sref)
-                    }
-                    delay(400L)
+                    mediaPlayer.stop()
                 } catch (_: Exception) {
-                    // Proceed even if zap fails
                 }
+            }
+
+            if (useZap && !skipZap) {
+                delay(80L)
+                var zapped = false
+                for (attempt in 1..2) {
+                    zapped = try {
+                        withContext(Dispatchers.IO) {
+                            EnigmaApi.zap(satIp, channel.sref)
+                        }
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (zapped) break
+                    delay(200L)
+                }
+                delay(150L)
                 showStatus(null)
             }
 
@@ -1214,6 +1233,10 @@ class MainActivity : AppCompatActivity() {
             mediaPlayer.media = media
             media.release()
             mediaPlayer.play()
+
+            // Defer single-channel EPG fetch until stream is already running
+            delay(1200L)
+            refreshCurrentChannelEpg(channel.sref)
         }
     }
 
@@ -1357,9 +1380,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.5"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.7"
         } catch (_: Exception) {
-            "2.5"
+            "2.7"
         }
     }
 
@@ -1373,7 +1396,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            16L
+            18L
         }
     }
 
@@ -2134,7 +2157,7 @@ class MainActivity : AppCompatActivity() {
 
             val nowEv = epg[ch.sref]?.now
             if (nowEv != null) {
-                holder.endTimeText.text = "do: ${timeFmt.format(Date(nowEv.endSec * 1000L))}"
+                holder.endTimeText.text = "${timeFmt.format(Date(nowEv.beginSec * 1000L))} - ${timeFmt.format(Date(nowEv.endSec * 1000L))}"
                 holder.endTimeText.visibility = View.VISIBLE
                 holder.epgText.text = nowEv.title
                 holder.bar.progress = nowEv.progress
