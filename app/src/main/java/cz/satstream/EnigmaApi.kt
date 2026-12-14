@@ -22,7 +22,8 @@ data class EpgEvent(
     val title: String,
     val beginSec: Long,
     val durationSec: Long,
-    val nowSec: Long
+    val nowSec: Long,
+    val description: String = ""
 ) {
     val endSec: Long get() = beginSec + durationSec
     val progress: Int
@@ -40,7 +41,24 @@ data class ChannelEpg(
     val nextList: List<EpgEvent> = emptyList()
 )
 
+data class EpgCacheResult(
+    val data: Map<String, ChannelEpg>,
+    val savedAtMs: Long
+)
+
 object EnigmaApi {
+
+    private fun extractDescription(eObj: JSONObject): String {
+        val shortDesc = eObj.optString("shortdesc", "").trim()
+        val longDesc = eObj.optString("longdesc", "").trim()
+        return when {
+            longDesc.isNotEmpty() && shortDesc.isNotEmpty() && !longDesc.contains(shortDesc, ignoreCase = true) ->
+                "$shortDesc\n\n$longDesc"
+            longDesc.isNotEmpty() -> longDesc
+            shortDesc.isNotEmpty() -> shortDesc
+            else -> ""
+        }
+    }
 
     private fun httpGet(urlStr: String, readTimeoutMs: Int = 10000): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -151,7 +169,8 @@ object EnigmaApi {
                         title = title,
                         beginSec = beginSec,
                         durationSec = durationSec,
-                        nowSec = nowSec
+                        nowSec = nowSec,
+                        description = extractDescription(eObj)
                     )
                 )
             }
@@ -182,7 +201,7 @@ object EnigmaApi {
 
             if (beginSec + durationSec > nowSec) {
                 grouped.getOrPut(sref) { mutableListOf() }.add(
-                    EpgEvent(title, beginSec, durationSec, nowSec)
+                    EpgEvent(title, beginSec, durationSec, nowSec, extractDescription(eObj))
                 )
             }
         }
@@ -212,6 +231,7 @@ object EnigmaApi {
                     o.put("t", ev.title)
                     o.put("b", ev.beginSec)
                     o.put("d", ev.durationSec)
+                    if (ev.description.isNotEmpty()) o.put("desc", ev.description)
                     arr.put(o)
                 }
                 channelsObj.put(sref, arr)
@@ -225,11 +245,16 @@ object EnigmaApi {
     }
 
     fun loadEpgCache(cacheDir: File, ip: String, bouquetRef: String, maxNext: Int = 7): Map<String, ChannelEpg> {
+        return loadEpgCacheWithMeta(cacheDir, ip, bouquetRef, maxNext).data
+    }
+
+    fun loadEpgCacheWithMeta(cacheDir: File, ip: String, bouquetRef: String, maxNext: Int = 7): EpgCacheResult {
         return try {
             val f = File(cacheDir, "epg_${ip.hashCode()}_${bouquetRef.hashCode()}.json")
-            if (!f.exists()) return emptyMap()
+            if (!f.exists()) return EpgCacheResult(emptyMap(), 0L)
             val root = JSONObject(f.readText(Charsets.UTF_8))
-            val data = root.optJSONObject("data") ?: return emptyMap()
+            val savedAt = root.optLong("savedAt", 0L)
+            val data = root.optJSONObject("data") ?: return EpgCacheResult(emptyMap(), savedAt)
             val nowSec = System.currentTimeMillis() / 1000L
             val result = mutableMapOf<String, ChannelEpg>()
 
@@ -243,8 +268,9 @@ object EnigmaApi {
                     val b = o.optLong("b", 0L)
                     val d = o.optLong("d", 0L)
                     val t = o.optString("t", "")
+                    val desc = o.optString("desc", "")
                     if (t.isNotEmpty() && b + d > nowSec) {
-                        upcoming.add(EpgEvent(t, b, d, nowSec))
+                        upcoming.add(EpgEvent(t, b, d, nowSec, desc))
                     }
                 }
                 upcoming.sortBy { it.beginSec }
@@ -255,9 +281,9 @@ object EnigmaApi {
                     )
                 }
             }
-            result
+            EpgCacheResult(result, savedAt)
         } catch (_: Exception) {
-            emptyMap()
+            EpgCacheResult(emptyMap(), 0L)
         }
     }
 

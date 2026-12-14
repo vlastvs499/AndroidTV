@@ -67,6 +67,9 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_ZAP = "use_zap"
         private const val KEY_HW_DEC = "use_hw_decoder"
         private const val KEY_EXTENDED_EPG = "use_extended_epg"
+        private const val KEY_EPG_DETAIL = "use_epg_detail"
+        private const val EPG_CACHE_TTL_MS = 10L * 60L * 60L * 1000L
+        private const val SIDE_INACTIVITY_MS = 20_000L
         private const val KEY_DEFAULT_IP = "default_sat_ip"
         private const val IP_MAREK = "192.168.1.110"
         private const val IP_MARCI = "192.168.1.130"
@@ -99,10 +102,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bouquetTitle: TextView
     private lateinit var recyclerView: RecyclerView
     private lateinit var adapter: ChannelAdapter
+    private lateinit var sideRightColumn: LinearLayout
     private lateinit var sideEpgPanel: LinearLayout
     private lateinit var sideEpgTitle: TextView
     private lateinit var sideEpgListContainer: LinearLayout
+    private lateinit var sideDetailPanel: LinearLayout
+    private lateinit var sideDetailTitle: TextView
+    private lateinit var sideDetailText: TextView
+    private lateinit var sideDetailScroll: ScrollView
     private var focusedSideIndex: Int = 0
+    private var sideInEpgPane: Boolean = false
+    private var sideEpgEvents: List<EpgEvent> = emptyList()
+    private var sideEpgSelectedIndex: Int = 0
 
     // Fullscreen Two-Column EPG Overlay (Long-press OK or Yellow button)
     private lateinit var epgOverlay: LinearLayout
@@ -137,6 +148,7 @@ class MainActivity : AppCompatActivity() {
     private var useZap: Boolean = true
     private var useHwDecoder: Boolean = false
     private var useExtendedEpg: Boolean = true
+    private var useEpgDetail: Boolean = true
     private var bouquets: List<Bouquet> = emptyList()
     private var currentBouquetIndex: Int = 0
     private var currentChannelIndex: Int = 0
@@ -173,6 +185,28 @@ class MainActivity : AppCompatActivity() {
         osdPanel.visibility = View.GONE
     }
 
+    private val sideInactivityRunnable = Runnable {
+        closeSideOverlay()
+    }
+
+    private fun resetSideInactivityTimer() {
+        uiHandler.removeCallbacks(sideInactivityRunnable)
+        if (sideOverlayContainer.visibility == View.VISIBLE) {
+            uiHandler.postDelayed(sideInactivityRunnable, SIDE_INACTIVITY_MS)
+        }
+    }
+
+    private fun cancelSideInactivityTimer() {
+        uiHandler.removeCallbacks(sideInactivityRunnable)
+    }
+
+    private fun closeSideOverlay() {
+        stopSideAutoScroll()
+        cancelSideInactivityTimer()
+        sideInEpgPane = false
+        sideOverlayContainer.visibility = View.GONE
+    }
+
     private val hideWarningRunnable = Runnable {
         remoteWarningText.visibility = View.GONE
     }
@@ -190,6 +224,7 @@ class MainActivity : AppCompatActivity() {
         useZap = prefs.getBoolean(KEY_ZAP, true)
         useHwDecoder = prefs.getBoolean(KEY_HW_DEC, false)
         useExtendedEpg = prefs.getBoolean(KEY_EXTENDED_EPG, true)
+        useEpgDetail = prefs.getBoolean(KEY_EPG_DETAIL, true)
 
         buildUi()
         initVlc()
@@ -298,9 +333,8 @@ class MainActivity : AppCompatActivity() {
 
         adapter = ChannelAdapter(
             onSelect = { index ->
-                stopSideAutoScroll()
+                closeSideOverlay()
                 currentChannelIndex = index
-                sideOverlayContainer.visibility = View.GONE
                 playCurrentChannel()
             },
             onFocus = { index ->
@@ -327,7 +361,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         val hintText = TextView(this).apply {
-            text = "◄ ► Buket | MENU IP a Zvuk | Dlouhé OK EPG"
+            text = "► Pořady/Detail | ◄ Buket | MENU Nastavení"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 12f
             setPadding(dp(8), dp(8), dp(8), 0)
@@ -339,7 +373,12 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(dp(420), LinearLayout.LayoutParams.MATCH_PARENT)
         )
 
-        // Compact floating EPG box to the right of side channel list (5 upcoming shows)
+        // Right column next to side channel list: Top = Upcoming shows, Bottom = Optional show detail
+        sideRightColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
+        }
+
         sideEpgPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -347,7 +386,7 @@ class MainActivity : AppCompatActivity() {
                 cornerRadius = dp(10).toFloat()
                 setStroke(dp(1), 0xFF263238.toInt())
             }
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
             visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
         }
 
@@ -355,7 +394,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(0xFF64B5F6.toInt())
             textSize = 17f
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(6))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -366,10 +405,74 @@ class MainActivity : AppCompatActivity() {
         }
         sideEpgPanel.addView(sideEpgListContainer)
 
-        sideOverlayContainer.addView(
+        sideRightColumn.addView(
             sideEpgPanel,
-            LinearLayout.LayoutParams(dp(380), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.TOP
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        // Optional detail window below the shows list (same width)
+        sideDetailPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(0xE60D1117.toInt())
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), 0xFF263238.toInt())
+            }
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            visibility = if (useExtendedEpg && useEpgDetail) View.VISIBLE else View.GONE
+        }
+
+        sideDetailTitle = TextView(this).apply {
+            setTextColor(0xFFFFD54F.toInt())
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        sideDetailPanel.addView(sideDetailTitle)
+
+        sideDetailScroll = ScrollView(this).apply {
+            isFocusable = false
+        }
+        sideDetailText = TextView(this).apply {
+            setTextColor(0xFFE0E6ED.toInt())
+            textSize = 14f
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        sideDetailScroll.addView(
+            sideDetailText,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        sideDetailPanel.addView(
+            sideDetailScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+
+        sideRightColumn.addView(
+            sideDetailPanel,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply {
+                topMargin = dp(10)
+            }
+        )
+
+        sideOverlayContainer.addView(
+            sideRightColumn,
+            LinearLayout.LayoutParams(dp(380), LinearLayout.LayoutParams.MATCH_PARENT).apply {
                 setMargins(dp(12), dp(24), dp(12), dp(24))
             }
         )
@@ -776,21 +879,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSideEpgBox(index: Int) {
         if (!useExtendedEpg) {
-            sideEpgPanel.visibility = View.GONE
+            sideRightColumn.visibility = View.GONE
             return
         }
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         val channel = bouquet.channels.getOrNull(index) ?: return
 
+        sideRightColumn.visibility = View.VISIBLE
         sideEpgPanel.visibility = View.VISIBLE
-        sideEpgTitle.text = "Následuje: ${channel.name}"
+        sideDetailPanel.visibility = if (useEpgDetail) View.VISIBLE else View.GONE
+        sideEpgTitle.text = "Pořady: ${channel.name}"
+        sideEpgSelectedIndex = 0
         renderSideEpgList(epgMap[channel.sref])
 
+        // Fetch from satellite only if this channel is completely missing from 10h local cache
         val existing = epgMap[channel.sref]
-        if (existing == null || existing.nextList.size < 5) {
+        if (existing == null) {
             sideEpgJob?.cancel()
             sideEpgJob = scope.launch {
-                delay(150L)
+                delay(200L)
                 try {
                     val detail = withContext(Dispatchers.IO) {
                         EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 7)
@@ -810,44 +917,65 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderSideEpgList(chEpg: ChannelEpg?) {
         sideEpgListContainer.removeAllViews()
-        val nextItems = chEpg?.nextList.orEmpty().take(5)
-        if (nextItems.isEmpty()) {
+        val combined = mutableListOf<EpgEvent>()
+        if (chEpg?.now != null) combined.add(chEpg.now)
+        combined.addAll(chEpg?.nextList.orEmpty().take(5))
+        sideEpgEvents = combined
+
+        if (combined.isEmpty()) {
             val emptyTv = TextView(this).apply {
-                text = "Další pořady nejsou k dispozici."
+                text = "Pořady nejsou k dispozici."
                 setTextColor(0xFF90A4AE.toInt())
                 textSize = 14f
                 setPadding(0, dp(4), 0, dp(4))
             }
             sideEpgListContainer.addView(emptyTv)
+            renderSideEpgDetail(null)
             return
         }
 
-        nextItems.forEachIndexed { idx, ev ->
+        sideEpgSelectedIndex = sideEpgSelectedIndex.coerceIn(0, combined.lastIndex)
+
+        combined.forEachIndexed { idx, ev ->
+            val isSelected = sideInEpgPane && idx == sideEpgSelectedIndex
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.TOP
-                setPadding(0, dp(5), 0, dp(5))
+                setPadding(dp(6), dp(5), dp(6), dp(5))
+                if (isSelected) {
+                    background = GradientDrawable().apply {
+                        setColor(0xFF1E88E5.toInt())
+                        cornerRadius = dp(6).toFloat()
+                    }
+                }
             }
             val startStr = timeFmt.format(Date(ev.beginSec * 1000L))
             val timeTv = TextView(this).apply {
                 text = startStr
-                setTextColor(0xFF90CAF9.toInt())
+                setTextColor(
+                    when {
+                        isSelected -> Color.WHITE
+                        idx == 0 && chEpg?.now != null -> 0xFFFFD54F.toInt()
+                        else -> 0xFF90CAF9.toInt()
+                    }
+                )
                 textSize = 14f
                 setTypeface(null, Typeface.BOLD)
             }
             val titleTv = TextView(this).apply {
                 text = ev.title
-                setTextColor(0xFFE0E6ED.toInt())
-                textSize = 15f
+                setTextColor(if (isSelected) Color.WHITE else 0xFFE0E6ED.toInt())
+                textSize = 14f
+                if (idx == 0 && chEpg?.now != null) setTypeface(null, Typeface.BOLD)
                 setPadding(dp(10), 0, 0, 0)
-                maxLines = 2
+                maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
             row.addView(timeTv)
             row.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             sideEpgListContainer.addView(row)
 
-            if (idx < nextItems.lastIndex) {
+            if (idx < combined.lastIndex) {
                 val sep = View(this).apply {
                     setBackgroundColor(0xFF1E2733.toInt())
                 }
@@ -857,6 +985,30 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+
+        renderSideEpgDetail(combined.getOrNull(sideEpgSelectedIndex))
+    }
+
+    private fun renderSideEpgDetail(ev: EpgEvent?) {
+        if (!useExtendedEpg || !useEpgDetail) {
+            sideDetailPanel.visibility = View.GONE
+            return
+        }
+        sideDetailPanel.visibility = View.VISIBLE
+        if (ev == null) {
+            sideDetailTitle.text = "Detail pořadu"
+            sideDetailText.text = "Žádné informace o pořadu."
+            return
+        }
+        val startStr = timeFmt.format(Date(ev.beginSec * 1000L))
+        val endStr = timeFmt.format(Date(ev.endSec * 1000L))
+        sideDetailTitle.text = "${ev.title} ($startStr - $endStr)"
+        sideDetailText.text = if (ev.description.isNotBlank()) {
+            ev.description
+        } else {
+            "Podrobný popis pořadu není v EPG k dispozici."
+        }
+        sideDetailScroll.scrollTo(0, 0)
     }
 
     private fun updateEpgDetailPane(index: Int) {
@@ -1088,26 +1240,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadBouquetEpgFromCacheAndNetwork() {
+    private fun loadBouquetEpgFromCacheAndNetwork(forceRefresh: Boolean = false) {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         bouquetEpgJob?.cancel()
         bouquetEpgJob = scope.launch {
-            if (epgMap.isEmpty()) {
+            var cacheIsFresh = false
+            if (!forceRefresh) {
                 val cached = withContext(Dispatchers.IO) {
-                    EnigmaApi.loadEpgCache(filesDir, satIp, bouquet.sref, maxNext = 7)
+                    EnigmaApi.loadEpgCacheWithMeta(filesDir, satIp, bouquet.sref, maxNext = 7)
                 }
-                if (cached.isNotEmpty()) {
-                    epgMap = cached.toMutableMap()
-                    adapter.updateEpgOnly(epgMap)
-                    epgChannelAdapter.updateEpgOnly(epgMap)
-                    updateOsdText()
-                    if (epgOverlay.visibility == View.VISIBLE) {
-                        updateEpgDetailPane(focusedEpgIndex)
+                if (cached.data.isNotEmpty()) {
+                    if (epgMap.isEmpty()) {
+                        epgMap = cached.data.toMutableMap()
+                        adapter.updateEpgOnly(epgMap)
+                        epgChannelAdapter.updateEpgOnly(epgMap)
+                        updateOsdText()
+                        if (epgOverlay.visibility == View.VISIBLE) {
+                            updateEpgDetailPane(focusedEpgIndex)
+                        }
+                        if (sideOverlayContainer.visibility == View.VISIBLE && useExtendedEpg) {
+                            updateSideEpgBox(focusedSideIndex)
+                        }
                     }
-                    if (sideOverlayContainer.visibility == View.VISIBLE && useExtendedEpg) {
-                        updateSideEpgBox(focusedSideIndex)
+                    val ageMs = System.currentTimeMillis() - cached.savedAtMs
+                    if (cached.savedAtMs > 0L && ageMs in 0L..EPG_CACHE_TTL_MS) {
+                        cacheIsFresh = true
                     }
                 }
+            }
+
+            if (cacheIsFresh && !forceRefresh) {
+                return@launch
             }
 
             try {
@@ -1129,9 +1292,14 @@ class MainActivity : AppCompatActivity() {
                     if (sideOverlayContainer.visibility == View.VISIBLE && useExtendedEpg) {
                         updateSideEpgBox(focusedSideIndex)
                     }
+                    if (forceRefresh) {
+                        Toast.makeText(this@MainActivity, "EPG aktualizováno a uloženo", Toast.LENGTH_SHORT).show()
+                    }
                 }
             } catch (_: Exception) {
-                // Non-fatal
+                if (forceRefresh) {
+                    Toast.makeText(this@MainActivity, "Nepodařilo se stáhnout EPG", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -1234,9 +1402,11 @@ class MainActivity : AppCompatActivity() {
             media.release()
             mediaPlayer.play()
 
-            // Defer single-channel EPG fetch until stream is already running
-            delay(1200L)
-            refreshCurrentChannelEpg(channel.sref)
+            // Only fetch single-channel EPG if missing from 10h local cache
+            if (epgMap[channel.sref]?.now == null) {
+                delay(1500L)
+                refreshCurrentChannelEpg(channel.sref)
+            }
         }
     }
 
@@ -1273,9 +1443,13 @@ class MainActivity : AppCompatActivity() {
         }
         osdPanel.visibility = View.GONE
         epgOverlay.visibility = View.GONE
+        sideInEpgPane = false
         sideOverlayContainer.visibility = View.VISIBLE
+        sideRightColumn.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
         sideEpgPanel.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
+        sideDetailPanel.visibility = if (useExtendedEpg && useEpgDetail) View.VISIBLE else View.GONE
         focusedSideIndex = currentChannelIndex
+        resetSideInactivityTimer()
 
         pruneExpiredEpgInMemory()
         adapter.updateEpgOnly(epgMap)
@@ -1380,9 +1554,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.7"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.8"
         } catch (_: Exception) {
-            "2.7"
+            "2.8"
         }
     }
 
@@ -1396,7 +1570,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            18L
+            19L
         }
     }
 
@@ -1567,7 +1741,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showIpAndSettingsDialog() {
-        stopSideAutoScroll()
+        closeSideOverlay()
         cancelOkLongPress()
 
         val container = LinearLayout(this).apply {
@@ -1685,8 +1859,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         val extEpgCheck = CheckBox(this).apply {
-            text = "Rozšířené EPG (5 pořadů vedle seznamu kanálů)"
+            text = "Rozšířené EPG (pořady vedle seznamu kanálů)"
             isChecked = useExtendedEpg
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
+        val detailEpgCheck = CheckBox(this).apply {
+            text = "Zobrazit detail pořadu pod seznamem pořadů"
+            isChecked = useEpgDetail
             setPadding(0, dp(6), 0, dp(6))
         }
 
@@ -1695,6 +1875,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(zapCheck)
         container.addView(hwCheck)
         container.addView(extEpgCheck)
+        container.addView(detailEpgCheck)
 
         // Default startup IP selector at the bottom of Menu
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1724,6 +1905,26 @@ class MainActivity : AppCompatActivity() {
         defIpGroup.addView(rbMarek)
         defIpGroup.check(if (savedDefaultIp == IP_MAREK) rbMarek.id else rbMarci.id)
         container.addView(defIpGroup)
+
+        val btnRefreshEpg = Button(this).apply {
+            text = "Obnovit EPG nyní (aktualizace cache)"
+            isAllCaps = false
+            textSize = 15f
+            setOnClickListener {
+                dialogRef?.dismiss()
+                Toast.makeText(this@MainActivity, "Stahuji čerstvé EPG ze satelitu...", Toast.LENGTH_SHORT).show()
+                loadBouquetEpgFromCacheAndNetwork(forceRefresh = true)
+            }
+        }
+        container.addView(
+            btnRefreshEpg,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        )
 
         val currentVerName = getCurrentVersionName()
         val btnUpdate = Button(this).apply {
@@ -1757,6 +1958,7 @@ class MainActivity : AppCompatActivity() {
                 val newZap = zapCheck.isChecked
                 val newHw = hwCheck.isChecked
                 val newExtEpg = extEpgCheck.isChecked
+                val newDetailEpg = detailEpgCheck.isChecked
                 val chosenDefaultIp = if (defIpGroup.checkedRadioButtonId == rbMarek.id) IP_MAREK else IP_MARCI
 
                 val ipChanged = newIp.isNotEmpty() && newIp != satIp
@@ -1766,16 +1968,20 @@ class MainActivity : AppCompatActivity() {
                 useZap = newZap
                 useHwDecoder = newHw
                 useExtendedEpg = newExtEpg
+                useEpgDetail = newDetailEpg
 
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_ZAP, useZap)
                     .putBoolean(KEY_HW_DEC, useHwDecoder)
                     .putBoolean(KEY_EXTENDED_EPG, useExtendedEpg)
+                    .putBoolean(KEY_EPG_DETAIL, useEpgDetail)
                     .putString(KEY_DEFAULT_IP, chosenDefaultIp)
                     .apply()
 
-                sideOverlayContainer.visibility = View.GONE
+                closeSideOverlay()
+                sideRightColumn.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
                 sideEpgPanel.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
+                sideDetailPanel.visibility = if (useExtendedEpg && useEpgDetail) View.VISIBLE else View.GONE
                 epgOverlay.visibility = View.GONE
                 if (hwChanged) {
                     reinitVlc()
@@ -1886,6 +2092,45 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (sideOverlayContainer.visibility == View.VISIBLE) {
+            resetSideInactivityTimer()
+            if (sideInEpgPane) {
+                return when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (sideEpgEvents.isNotEmpty()) {
+                            sideEpgSelectedIndex = (sideEpgSelectedIndex - 1 + sideEpgEvents.size) % sideEpgEvents.size
+                            val ch = bouquets.getOrNull(currentBouquetIndex)?.channels?.getOrNull(focusedSideIndex)
+                            renderSideEpgList(if (ch != null) epgMap[ch.sref] else null)
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (sideEpgEvents.isNotEmpty()) {
+                            sideEpgSelectedIndex = (sideEpgSelectedIndex + 1) % sideEpgEvents.size
+                            val ch = bouquets.getOrNull(currentBouquetIndex)?.channels?.getOrNull(focusedSideIndex)
+                            renderSideEpgList(if (ch != null) epgMap[ch.sref] else null)
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        sideInEpgPane = false
+                        val ch = bouquets.getOrNull(currentBouquetIndex)?.channels?.getOrNull(focusedSideIndex)
+                        renderSideEpgList(if (ch != null) epgMap[ch.sref] else null)
+                        focusInRecycler(recyclerView, focusedSideIndex)
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                        closeSideOverlay()
+                        currentChannelIndex = focusedSideIndex
+                        playCurrentChannel()
+                        true
+                    }
+                    KeyEvent.KEYCODE_BACK -> {
+                        closeSideOverlay()
+                        true
+                    }
+                    else -> super.onKeyDown(keyCode, event)
+                }
+            }
             return when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP -> {
                     if (event == null || event.repeatCount == 0) {
@@ -1905,17 +2150,32 @@ class MainActivity : AppCompatActivity() {
                     }
                     true
                 }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (useExtendedEpg && sideEpgEvents.isNotEmpty()) {
+                        stopSideAutoScroll()
+                        sideInEpgPane = true
+                        sideEpgSelectedIndex = 0
+                        val ch = bouquets.getOrNull(currentBouquetIndex)?.channels?.getOrNull(focusedSideIndex)
+                        renderSideEpgList(if (ch != null) epgMap[ch.sref] else null)
+                    } else {
+                        switchBouquet(1, forEpgOverlay = false)
+                    }
+                    true
+                }
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
                     switchBouquet(-1, forEpgOverlay = false)
                     true
                 }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> {
+                    switchBouquet(-1, forEpgOverlay = false)
+                    true
+                }
+                KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
                     switchBouquet(1, forEpgOverlay = false)
                     true
                 }
                 KeyEvent.KEYCODE_BACK -> {
-                    stopSideAutoScroll()
-                    sideOverlayContainer.visibility = View.GONE
+                    closeSideOverlay()
                     true
                 }
                 else -> super.onKeyDown(keyCode, event)
@@ -1985,6 +2245,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         stopSideAutoScroll()
+        cancelSideInactivityTimer()
         cancelOkLongPress()
         playJob?.cancel()
         remoteMonitorJob?.cancel()
@@ -2001,6 +2262,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         stopSideAutoScroll()
+        cancelSideInactivityTimer()
         cancelOkLongPress()
         uiHandler.removeCallbacks(hideOsdRunnable)
         uiHandler.removeCallbacks(hideWarningRunnable)
@@ -2097,7 +2359,7 @@ class MainActivity : AppCompatActivity() {
             }
             val endTimeText = TextView(parent.context).apply {
                 setTextColor(0xFFFFD54F.toInt())
-                textSize = 13f
+                textSize = 15f
                 setTypeface(null, Typeface.BOLD)
                 setPadding(dp(8), 0, 0, 0)
                 maxLines = 1
