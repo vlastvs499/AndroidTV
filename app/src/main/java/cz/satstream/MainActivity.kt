@@ -74,7 +74,8 @@ class MainActivity : AppCompatActivity() {
         private const val IP_MAREK = "192.168.1.110"
         private const val IP_MARCI = "192.168.1.130"
         private const val DEFAULT_IP = IP_MARCI
-        private const val STREAM_CACHE_MS = 350
+        private const val KEY_STREAM_CACHE_MS = "stream_cache_ms"
+        private const val DEFAULT_STREAM_CACHE_MS = 200
         private const val AUDIO_LANG_PREF = "ces,cze,cs,slk,slo,sk"
         private const val OK_LONG_PRESS_MS = 550L
         private const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/vlastvs499/AndroidTV/releases/latest"
@@ -148,6 +149,7 @@ class MainActivity : AppCompatActivity() {
     private var satIp: String = DEFAULT_IP
     private var useZap: Boolean = true
     private var useHwDecoder: Boolean = false
+    private var streamCacheMs: Int = DEFAULT_STREAM_CACHE_MS
     private var useExtendedEpg: Boolean = true
     private var useEpgDetail: Boolean = true
     private var bouquets: List<Bouquet> = emptyList()
@@ -225,6 +227,7 @@ class MainActivity : AppCompatActivity() {
         satIp = prefs.getString(KEY_DEFAULT_IP, DEFAULT_IP) ?: DEFAULT_IP
         useZap = prefs.getBoolean(KEY_ZAP, true)
         useHwDecoder = prefs.getBoolean(KEY_HW_DEC, false)
+        streamCacheMs = prefs.getInt(KEY_STREAM_CACHE_MS, DEFAULT_STREAM_CACHE_MS)
         useExtendedEpg = prefs.getBoolean(KEY_EXTENDED_EPG, true)
         useEpgDetail = prefs.getBoolean(KEY_EPG_DETAIL, true)
 
@@ -1180,8 +1183,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun initVlc() {
         val args = arrayListOf(
-            "--network-caching=$STREAM_CACHE_MS",
-            "--live-caching=$STREAM_CACHE_MS",
+            "--network-caching=$streamCacheMs",
+            "--live-caching=$streamCacheMs",
             "--audio-language=$AUDIO_LANG_PREF",
             "--avcodec-threads=4",
             "--deinterlace=1",
@@ -1453,8 +1456,8 @@ class MainActivity : AppCompatActivity() {
             if (!useHwDecoder) {
                 media.addOption(":avcodec-hw=none")
             }
-            media.addOption(":network-caching=$STREAM_CACHE_MS")
-            media.addOption(":live-caching=$STREAM_CACHE_MS")
+            media.addOption(":network-caching=$streamCacheMs")
+            media.addOption(":live-caching=$streamCacheMs")
             media.addOption(":audio-language=$AUDIO_LANG_PREF")
             media.addOption(":clock-jitter=0")
             mediaPlayer.media = media
@@ -1618,9 +1621,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.13"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.14"
         } catch (_: Exception) {
-            "2.13"
+            "2.14"
         }
     }
 
@@ -1634,7 +1637,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            24L
+            25L
         }
     }
 
@@ -1970,6 +1973,50 @@ class MainActivity : AppCompatActivity() {
         defIpGroup.check(if (savedDefaultIp == IP_MAREK) rbMarek.id else rbMarci.id)
         container.addView(defIpGroup)
 
+        val bufLabel = TextView(this).apply {
+            text = "Buffer přehrávače (menší = rychlejší přepnutí):"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        container.addView(bufLabel)
+
+        val bufGroup = RadioGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val rbBuf150 = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "150 ms"
+            setPadding(0, 0, dp(10), 0)
+        }
+        val rbBuf200 = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "200 ms"
+            setPadding(0, 0, dp(10), 0)
+        }
+        val rbBuf350 = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "350 ms"
+            setPadding(0, 0, dp(10), 0)
+        }
+        val rbBuf600 = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "600 ms"
+        }
+        bufGroup.addView(rbBuf150)
+        bufGroup.addView(rbBuf200)
+        bufGroup.addView(rbBuf350)
+        bufGroup.addView(rbBuf600)
+        bufGroup.check(
+            when (streamCacheMs) {
+                150 -> rbBuf150.id
+                350 -> rbBuf350.id
+                600 -> rbBuf600.id
+                else -> rbBuf200.id
+            }
+        )
+        container.addView(bufGroup)
+
         val btnRefreshEpg = Button(this).apply {
             text = "Obnovit EPG nyní (aktualizace cache)"
             isAllCaps = false
@@ -2024,19 +2071,28 @@ class MainActivity : AppCompatActivity() {
                 val newExtEpg = extEpgCheck.isChecked
                 val newDetailEpg = detailEpgCheck.isChecked
                 val chosenDefaultIp = if (defIpGroup.checkedRadioButtonId == rbMarek.id) IP_MAREK else IP_MARCI
+                val chosenCacheMs = when (bufGroup.checkedRadioButtonId) {
+                    rbBuf150.id -> 150
+                    rbBuf350.id -> 350
+                    rbBuf600.id -> 600
+                    else -> 200
+                }
 
                 val ipChanged = newIp.isNotEmpty() && newIp != satIp
                 val hwChanged = newHw != useHwDecoder
+                val cacheChanged = chosenCacheMs != streamCacheMs
 
                 if (newIp.isNotEmpty()) satIp = newIp
                 useZap = newZap
                 useHwDecoder = newHw
+                streamCacheMs = chosenCacheMs
                 useExtendedEpg = newExtEpg
                 useEpgDetail = newDetailEpg
 
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_ZAP, useZap)
                     .putBoolean(KEY_HW_DEC, useHwDecoder)
+                    .putInt(KEY_STREAM_CACHE_MS, streamCacheMs)
                     .putBoolean(KEY_EXTENDED_EPG, useExtendedEpg)
                     .putBoolean(KEY_EPG_DETAIL, useEpgDetail)
                     .putString(KEY_DEFAULT_IP, chosenDefaultIp)
@@ -2047,7 +2103,7 @@ class MainActivity : AppCompatActivity() {
                 sideEpgPanel.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
                 sideDetailPanel.visibility = if (useExtendedEpg && useEpgDetail) View.VISIBLE else View.GONE
                 epgOverlay.visibility = View.GONE
-                if (hwChanged) {
+                if (hwChanged || cacheChanged) {
                     reinitVlc()
                 }
                 if (ipChanged) {
