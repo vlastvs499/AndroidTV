@@ -69,6 +69,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_EXTENDED_EPG = "use_extended_epg"
         private const val KEY_EPG_DETAIL = "use_epg_detail"
         private const val KEY_AUTO_SWITCH_REMOTE = "auto_switch_opposite_on_remote"
+        private const val KEY_TUNE_ORIGINAL_ON_BOX_SWITCH = "tune_original_on_box_switch"
         private const val EPG_CACHE_TTL_MS = 10L * 60L * 60L * 1000L
         private const val SIDE_INACTIVITY_MS = 25_000L
         private const val KEY_DEFAULT_IP = "default_sat_ip"
@@ -154,6 +155,7 @@ class MainActivity : AppCompatActivity() {
     private var useExtendedEpg: Boolean = true
     private var useEpgDetail: Boolean = true
     private var useAutoSwitchOnRemote: Boolean = true
+    private var useTuneOriginalOnBoxSwitch: Boolean = false
     private var bouquets: List<Bouquet> = emptyList()
     private var currentBouquetIndex: Int = 0
     private var currentChannelIndex: Int = 0
@@ -234,6 +236,7 @@ class MainActivity : AppCompatActivity() {
         useExtendedEpg = prefs.getBoolean(KEY_EXTENDED_EPG, true)
         useEpgDetail = prefs.getBoolean(KEY_EPG_DETAIL, true)
         useAutoSwitchOnRemote = prefs.getBoolean(KEY_AUTO_SWITCH_REMOTE, true)
+        useTuneOriginalOnBoxSwitch = prefs.getBoolean(KEY_TUNE_ORIGINAL_ON_BOX_SWITCH, false)
 
         buildUi()
         initVlc()
@@ -807,7 +810,7 @@ class MainActivity : AppCompatActivity() {
                             showRemoteSwitchWarning("Na $fromLabel někdo přepnul – přepínám na $toLabel...")
                             switchToSatellite(
                                 newIp = oppositeIp,
-                                preferredChannelSref = expectedSref,
+                                preferredChannelSref = if (useTuneOriginalOnBoxSwitch) expectedSref else null,
                                 keepWarningBanner = true
                             )
                         } else {
@@ -1677,9 +1680,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.15"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.16"
         } catch (_: Exception) {
-            "2.15"
+            "2.16"
         }
     }
 
@@ -1693,7 +1696,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            26L
+            27L
         }
     }
 
@@ -2009,6 +2012,12 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, dp(6))
         }
 
+        val tuneOriginalOnBoxSwitchCheck = CheckBox(this).apply {
+            text = "Při změně boxu přepnout na původní program"
+            isChecked = useTuneOriginalOnBoxSwitch
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
         container.addView(ipLabel)
         container.addView(ipInput)
         container.addView(zapCheck)
@@ -2016,6 +2025,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(extEpgCheck)
         container.addView(detailEpgCheck)
         container.addView(autoSwitchRemoteCheck)
+        container.addView(tuneOriginalOnBoxSwitchCheck)
 
         // Default startup IP selector at the bottom of Menu
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -2144,6 +2154,7 @@ class MainActivity : AppCompatActivity() {
                 val newExtEpg = extEpgCheck.isChecked
                 val newDetailEpg = detailEpgCheck.isChecked
                 val newAutoSwitchRemote = autoSwitchRemoteCheck.isChecked
+                val newTuneOriginalOnBoxSwitch = tuneOriginalOnBoxSwitchCheck.isChecked
                 val chosenDefaultIp = if (defIpGroup.checkedRadioButtonId == rbMarek.id) IP_MAREK else IP_MARCI
                 val chosenCacheMs = when (bufGroup.checkedRadioButtonId) {
                     rbBuf150.id -> 150
@@ -2163,6 +2174,7 @@ class MainActivity : AppCompatActivity() {
                 useExtendedEpg = newExtEpg
                 useEpgDetail = newDetailEpg
                 useAutoSwitchOnRemote = newAutoSwitchRemote
+                useTuneOriginalOnBoxSwitch = newTuneOriginalOnBoxSwitch
 
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_ZAP, useZap)
@@ -2171,6 +2183,7 @@ class MainActivity : AppCompatActivity() {
                     .putBoolean(KEY_EXTENDED_EPG, useExtendedEpg)
                     .putBoolean(KEY_EPG_DETAIL, useEpgDetail)
                     .putBoolean(KEY_AUTO_SWITCH_REMOTE, useAutoSwitchOnRemote)
+                    .putBoolean(KEY_TUNE_ORIGINAL_ON_BOX_SWITCH, useTuneOriginalOnBoxSwitch)
                     .putString(KEY_DEFAULT_IP, chosenDefaultIp)
                     .apply()
 
