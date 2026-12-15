@@ -894,9 +894,9 @@ class MainActivity : AppCompatActivity() {
         sideEpgSelectedIndex = 0
         renderSideEpgList(epgMap[channel.sref])
 
-        // Fetch from satellite only if this channel is completely missing from 10h local cache
+        // Fetch full channel EPG if missing or only populated with quick Now/Next (fewer than 2 next shows)
         val existing = epgMap[channel.sref]
-        if (existing == null) {
+        if (existing == null || existing.nextList.size < 2) {
             sideEpgJob?.cancel()
             sideEpgJob = scope.launch {
                 delay(200L)
@@ -1256,39 +1256,46 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 showStatus(null)
-                loadBouquetEpgFromCacheAndNetwork(networkDelayMs = 60_000L)
                 refreshBouquetUi()
                 playCurrentChannel(skipZap = alreadyTuned)
+                loadBouquetEpgFromCacheAndNetwork(quickNowNextDelayMs = 2000L, networkDelayMs = 45_000L)
             } catch (e: Exception) {
                 showStatus("Chyba připojení k ${satFullLabel(satIp)}: ${e.message}\n(Stiskněte MENU pro výběr IP)")
             }
         }
     }
 
+    private fun applyEpgToUi() {
+        adapter.updateEpgOnly(epgMap)
+        epgChannelAdapter.updateEpgOnly(epgMap)
+        updateOsdText()
+        if (epgOverlay.visibility == View.VISIBLE) {
+            updateEpgDetailPane(focusedEpgIndex)
+        }
+        if (sideOverlayContainer.visibility == View.VISIBLE && useExtendedEpg) {
+            updateSideEpgBox(focusedSideIndex)
+        }
+    }
+
     private fun loadBouquetEpgFromCacheAndNetwork(
         forceRefresh: Boolean = false,
+        quickNowNextDelayMs: Long = 0L,
         networkDelayMs: Long = 0L
     ) {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
+        val targetBouquetSref = bouquet.sref
         bouquetEpgJob?.cancel()
         bouquetEpgJob = scope.launch {
             var cacheIsFresh = false
             if (!forceRefresh) {
                 val cached = withContext(Dispatchers.IO) {
-                    EnigmaApi.loadEpgCacheWithMeta(filesDir, satIp, bouquet.sref, maxNext = 40)
+                    EnigmaApi.loadEpgCacheWithMeta(filesDir, satIp, targetBouquetSref, maxNext = 40)
                 }
+                if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) return@launch
                 if (cached.data.isNotEmpty()) {
                     if (epgMap.isEmpty()) {
                         epgMap = cached.data.toMutableMap()
-                        adapter.updateEpgOnly(epgMap)
-                        epgChannelAdapter.updateEpgOnly(epgMap)
-                        updateOsdText()
-                        if (epgOverlay.visibility == View.VISIBLE) {
-                            updateEpgDetailPane(focusedEpgIndex)
-                        }
-                        if (sideOverlayContainer.visibility == View.VISIBLE && useExtendedEpg) {
-                            updateSideEpgBox(focusedSideIndex)
-                        }
+                        applyEpgToUi()
                     }
                     val ageMs = System.currentTimeMillis() - cached.savedAtMs
                     if (cached.savedAtMs > 0L && ageMs in 0L..EPG_CACHE_TTL_MS) {
@@ -1297,33 +1304,52 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            // Phase 1: Fast Now/Next fetch (~2s after start or bouquet switch) so ALL channels show running programs
+            val missingAnyNow = bouquet.channels.any { epgMap[it.sref]?.now == null }
+            if (!forceRefresh && quickNowNextDelayMs > 0L && (!cacheIsFresh || missingAnyNow)) {
+                delay(quickNowNextDelayMs)
+                if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) return@launch
+                try {
+                    val quickData = withContext(Dispatchers.IO) {
+                        EnigmaApi.fetchNowNextEpg(satIp, targetBouquetSref)
+                    }
+                    if (bouquets.getOrNull(currentBouquetIndex)?.sref == targetBouquetSref && quickData.isNotEmpty()) {
+                        for ((sref, qEpg) in quickData) {
+                            val existing = epgMap[sref]
+                            if (existing != null && existing.nextList.size > 2) {
+                                epgMap[sref] = existing.copy(now = qEpg.now ?: existing.now)
+                            } else {
+                                epgMap[sref] = qEpg
+                            }
+                        }
+                        applyEpgToUi()
+                    }
+                } catch (_: Exception) {
+                    // Non-fatal; Phase 2 or single-channel fetch will retry
+                }
+            }
+
             if (cacheIsFresh && !forceRefresh) {
                 return@launch
             }
 
+            // Phase 2: Full Multi-EPG (40 shows + descriptions) saved into 10h local cache
             if (networkDelayMs > 0L && !forceRefresh) {
                 delay(networkDelayMs)
             }
+            if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) return@launch
 
             try {
                 val fresh = withContext(Dispatchers.IO) {
-                    val data = EnigmaApi.fetchMultiEpg(satIp, bouquet.sref, maxNext = 40)
+                    val data = EnigmaApi.fetchMultiEpg(satIp, targetBouquetSref, maxNext = 40)
                     if (data.isNotEmpty()) {
-                        EnigmaApi.saveEpgCache(filesDir, satIp, bouquet.sref, data)
+                        EnigmaApi.saveEpgCache(filesDir, satIp, targetBouquetSref, data)
                     }
                     data
                 }
-                if (fresh.isNotEmpty()) {
+                if (bouquets.getOrNull(currentBouquetIndex)?.sref == targetBouquetSref && fresh.isNotEmpty()) {
                     epgMap = fresh.toMutableMap()
-                    adapter.updateEpgOnly(epgMap)
-                    epgChannelAdapter.updateEpgOnly(epgMap)
-                    updateOsdText()
-                    if (epgOverlay.visibility == View.VISIBLE) {
-                        updateEpgDetailPane(focusedEpgIndex)
-                    }
-                    if (sideOverlayContainer.visibility == View.VISIBLE && useExtendedEpg) {
-                        updateSideEpgBox(focusedSideIndex)
-                    }
+                    applyEpgToUi()
                     if (forceRefresh) {
                         Toast.makeText(this@MainActivity, "EPG aktualizováno a uloženo", Toast.LENGTH_SHORT).show()
                     }
@@ -1435,10 +1461,12 @@ class MainActivity : AppCompatActivity() {
             media.release()
             mediaPlayer.play()
 
-            // Only fetch EPG in background after stream is already running
-            if (epgMap.isEmpty()) {
-                delay(2000L)
-                loadBouquetEpgFromCacheAndNetwork(networkDelayMs = 500L)
+            // Resume background Now/Next EPG for all channels 2s after stream starts if any are missing
+            val curBouquet = bouquets.getOrNull(currentBouquetIndex)
+            val needsBouquetNowNext = curBouquet != null &&
+                (epgMap.isEmpty() || curBouquet.channels.any { epgMap[it.sref]?.now == null })
+            if (needsBouquetNowNext) {
+                loadBouquetEpgFromCacheAndNetwork(quickNowNextDelayMs = 2000L, networkDelayMs = 20_000L)
             } else if (epgMap[channel.sref]?.now == null) {
                 delay(1500L)
                 refreshCurrentChannelEpg(channel.sref)
@@ -1469,7 +1497,7 @@ class MainActivity : AppCompatActivity() {
             focusInRecycler(recyclerView, 0)
             if (useExtendedEpg) updateSideEpgBox(0)
         }
-        loadBouquetEpgFromCacheAndNetwork(networkDelayMs = 1200L)
+        loadBouquetEpgFromCacheAndNetwork(quickNowNextDelayMs = 2000L, networkDelayMs = 6000L)
     }
 
     private fun openChannelList() {
@@ -1590,9 +1618,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.12"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.13"
         } catch (_: Exception) {
-            "2.12"
+            "2.13"
         }
     }
 
@@ -1606,7 +1634,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            23L
+            24L
         }
     }
 

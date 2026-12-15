@@ -135,6 +135,12 @@ object EnigmaApi {
         return result
     }
 
+    fun fetchNowNextEpg(ip: String, bouquetRef: String): Map<String, ChannelEpg> {
+        val encodedRef = URLEncoder.encode(bouquetRef, "UTF-8")
+        val body = httpGet("http://$ip/api/epgnownext?bRef=$encodedRef", readTimeoutMs = 5000)
+        return parseEventsJson(body, maxNext = 2)
+    }
+
     fun fetchMultiEpg(ip: String, bouquetRef: String, maxNext: Int = 40): Map<String, ChannelEpg> {
         val encodedRef = URLEncoder.encode(bouquetRef, "UTF-8")
         val body = try {
