@@ -1381,7 +1381,8 @@ class MainActivity : AppCompatActivity() {
         epgChannelAdapter.setActiveIndex(currentChannelIndex)
         showOsd()
 
-        // Cancel competing OpenWebif EPG requests so zap is never queued behind them
+        // Cancel all competing OpenWebif EPG requests (including bouquet EPG) so zap is never blocked
+        bouquetEpgJob?.cancel()
         channelEpgJob?.cancel()
         sideEpgJob?.cancel()
         focusedEpgJob?.cancel()
@@ -1403,7 +1404,7 @@ class MainActivity : AppCompatActivity() {
             if (useZap && !skipZap) {
                 delay(80L)
                 var zapped = false
-                for (attempt in 1..2) {
+                for (attempt in 1..3) {
                     zapped = try {
                         withContext(Dispatchers.IO) {
                             EnigmaApi.zap(satIp, channel.sref)
@@ -1412,9 +1413,9 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                     if (zapped) break
-                    delay(200L)
+                    delay(250L)
                 }
-                delay(150L)
+                delay(180L)
                 showStatus(null)
             }
 
@@ -1432,8 +1433,11 @@ class MainActivity : AppCompatActivity() {
             media.release()
             mediaPlayer.play()
 
-            // Only fetch single-channel EPG if missing from 10h local cache
-            if (epgMap[channel.sref]?.now == null) {
+            // Only fetch EPG in background after stream is already running
+            if (epgMap.isEmpty()) {
+                delay(2000L)
+                loadBouquetEpgFromCacheAndNetwork(networkDelayMs = 500L)
+            } else if (epgMap[channel.sref]?.now == null) {
                 delay(1500L)
                 refreshCurrentChannelEpg(channel.sref)
             }
@@ -1463,7 +1467,7 @@ class MainActivity : AppCompatActivity() {
             focusInRecycler(recyclerView, 0)
             if (useExtendedEpg) updateSideEpgBox(0)
         }
-        loadBouquetEpgFromCacheAndNetwork()
+        loadBouquetEpgFromCacheAndNetwork(networkDelayMs = 1200L)
     }
 
     private fun openChannelList() {
@@ -1584,9 +1588,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.10"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.11"
         } catch (_: Exception) {
-            "2.10"
+            "2.11"
         }
     }
 
@@ -1600,7 +1604,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            21L
+            22L
         }
     }
 
