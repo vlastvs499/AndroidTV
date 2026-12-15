@@ -902,7 +902,7 @@ class MainActivity : AppCompatActivity() {
                 delay(200L)
                 try {
                     val detail = withContext(Dispatchers.IO) {
-                        EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 7)
+                        EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 40)
                     }
                     if (detail.now != null || detail.nextList.isNotEmpty()) {
                         epgMap[channel.sref] = detail
@@ -1048,7 +1048,7 @@ class MainActivity : AppCompatActivity() {
                 delay(150L)
                 try {
                     val detail = withContext(Dispatchers.IO) {
-                        EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 7)
+                        EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 40)
                     }
                     if (detail.now != null || detail.nextList.isNotEmpty()) {
                         epgMap[channel.sref] = detail
@@ -1273,7 +1273,7 @@ class MainActivity : AppCompatActivity() {
             var cacheIsFresh = false
             if (!forceRefresh) {
                 val cached = withContext(Dispatchers.IO) {
-                    EnigmaApi.loadEpgCacheWithMeta(filesDir, satIp, bouquet.sref, maxNext = 7)
+                    EnigmaApi.loadEpgCacheWithMeta(filesDir, satIp, bouquet.sref, maxNext = 40)
                 }
                 if (cached.data.isNotEmpty()) {
                     if (epgMap.isEmpty()) {
@@ -1305,7 +1305,7 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 val fresh = withContext(Dispatchers.IO) {
-                    val data = EnigmaApi.fetchMultiEpg(satIp, bouquet.sref, maxNext = 7)
+                    val data = EnigmaApi.fetchMultiEpg(satIp, bouquet.sref, maxNext = 40)
                     if (data.isNotEmpty()) {
                         EnigmaApi.saveEpgCache(filesDir, satIp, bouquet.sref, data)
                     }
@@ -1339,7 +1339,7 @@ class MainActivity : AppCompatActivity() {
         channelEpgJob = scope.launch {
             try {
                 val detailEpg = withContext(Dispatchers.IO) {
-                    EnigmaApi.fetchChannelEpg(satIp, channelRef, maxNext = 7)
+                    EnigmaApi.fetchChannelEpg(satIp, channelRef, maxNext = 40)
                 }
                 if (detailEpg.now != null || detailEpg.nextList.isNotEmpty()) {
                     epgMap[channelRef] = detailEpg
@@ -1584,9 +1584,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.9"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.10"
         } catch (_: Exception) {
-            "2.9"
+            "2.10"
         }
     }
 
@@ -1600,7 +1600,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            20L
+            21L
         }
     }
 
@@ -2063,6 +2063,39 @@ class MainActivity : AppCompatActivity() {
         return super.onKeyUp(keyCode, event)
     }
 
+    private fun handleStepBackWithoutExit() {
+        when {
+            epgOverlay.visibility == View.VISIBLE -> {
+                epgOverlay.visibility = View.GONE
+            }
+            sideOverlayContainer.visibility == View.VISIBLE -> {
+                if (sideInEpgPane) {
+                    sideInEpgPane = false
+                    val ch = bouquets.getOrNull(currentBouquetIndex)?.channels?.getOrNull(focusedSideIndex)
+                    renderSideEpgList(if (ch != null) epgMap[ch.sref] else null)
+                    focusInRecycler(recyclerView, focusedSideIndex)
+                    resetSideInactivityTimer()
+                } else {
+                    closeSideOverlay()
+                }
+            }
+            remoteWarningText.visibility == View.VISIBLE -> {
+                remoteWarningText.visibility = View.GONE
+            }
+            numberBuffer.isNotEmpty() -> {
+                uiHandler.removeCallbacks(commitNumberRunnable)
+                numberBuffer.clear()
+                numberInputText.visibility = View.GONE
+            }
+            osdPanel.visibility == View.VISIBLE -> {
+                osdPanel.visibility = View.GONE
+            }
+            else -> {
+                // Already at top-level playback: never exit the app
+            }
+        }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val digit = when (keyCode) {
             in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> keyCode - KeyEvent.KEYCODE_0
@@ -2100,6 +2133,12 @@ class MainActivity : AppCompatActivity() {
             } else {
                 openEpgOverview()
             }
+            return true
+        }
+
+        // P+ acts as Exit / Step one level up without ever closing the app
+        if (keyCode == KeyEvent.KEYCODE_PAGE_UP || keyCode == KeyEvent.KEYCODE_CHANNEL_UP) {
+            handleStepBackWithoutExit()
             return true
         }
 
@@ -2196,10 +2235,6 @@ class MainActivity : AppCompatActivity() {
                     switchBouquet(-1, forEpgOverlay = false)
                     true
                 }
-                KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> {
-                    switchBouquet(-1, forEpgOverlay = false)
-                    true
-                }
                 KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
                     switchBouquet(1, forEpgOverlay = false)
                     true
@@ -2237,7 +2272,7 @@ class MainActivity : AppCompatActivity() {
                 openChannelList()
                 true
             }
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_CHANNEL_UP -> {
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
                 switchChannel(-1)
                 true
             }
