@@ -68,6 +68,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_HW_DEC = "use_hw_decoder"
         private const val KEY_EXTENDED_EPG = "use_extended_epg"
         private const val KEY_EPG_DETAIL = "use_epg_detail"
+        private const val KEY_AUTO_SWITCH_REMOTE = "auto_switch_opposite_on_remote"
         private const val EPG_CACHE_TTL_MS = 10L * 60L * 60L * 1000L
         private const val SIDE_INACTIVITY_MS = 25_000L
         private const val KEY_DEFAULT_IP = "default_sat_ip"
@@ -152,6 +153,7 @@ class MainActivity : AppCompatActivity() {
     private var streamCacheMs: Int = DEFAULT_STREAM_CACHE_MS
     private var useExtendedEpg: Boolean = true
     private var useEpgDetail: Boolean = true
+    private var useAutoSwitchOnRemote: Boolean = true
     private var bouquets: List<Bouquet> = emptyList()
     private var currentBouquetIndex: Int = 0
     private var currentChannelIndex: Int = 0
@@ -162,6 +164,7 @@ class MainActivity : AppCompatActivity() {
     private var currentPlayingSref: String? = null
     private var lastLocalTuneTimeMs: Long = 0L
     private var lastWarnedRemoteSref: String? = null
+    private var lastAutoSatelliteSwitchTimeMs: Long = 0L
 
     // Long-press OK detection for opening fullscreen EPG
     private var okDownInPlayback: Boolean = false
@@ -230,6 +233,7 @@ class MainActivity : AppCompatActivity() {
         streamCacheMs = prefs.getInt(KEY_STREAM_CACHE_MS, DEFAULT_STREAM_CACHE_MS)
         useExtendedEpg = prefs.getBoolean(KEY_EXTENDED_EPG, true)
         useEpgDetail = prefs.getBoolean(KEY_EPG_DETAIL, true)
+        useAutoSwitchOnRemote = prefs.getBoolean(KEY_AUTO_SWITCH_REMOTE, true)
 
         buildUi()
         initVlc()
@@ -261,6 +265,14 @@ class MainActivity : AppCompatActivity() {
             IP_MAREK -> "$IP_MAREK  Marek"
             IP_MARCI -> "$IP_MARCI  Marci"
             else -> ip
+        }
+    }
+
+    private fun oppositeSatelliteIp(ip: String): String? {
+        return when (ip) {
+            IP_MARCI -> IP_MAREK
+            IP_MAREK -> IP_MARCI
+            else -> null
         }
     }
 
@@ -759,8 +771,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
     }
 
-    private fun showRemoteSwitchWarning() {
-        remoteWarningText.text = "Pozor! Na přijímači někdo ručně přepnul!"
+    private fun showRemoteSwitchWarning(customText: String? = null) {
+        remoteWarningText.text = customText ?: "Pozor! Na přijímači někdo ručně přepnul!"
         remoteWarningText.visibility = View.VISIBLE
         uiHandler.removeCallbacks(hideWarningRunnable)
         uiHandler.postDelayed(hideWarningRunnable, 8000L)
@@ -773,7 +785,8 @@ class MainActivity : AppCompatActivity() {
                 delay(4000L)
                 val expectedSref = currentPlayingSref
                 if (expectedSref.isNullOrEmpty()) continue
-                if (System.currentTimeMillis() - lastLocalTuneTimeMs < 5500L) continue
+                val now = System.currentTimeMillis()
+                if (now - lastLocalTuneTimeMs < 5500L) continue
 
                 val activeRemoteRef = withContext(Dispatchers.IO) {
                     EnigmaApi.fetchCurrentServiceRef(satIp)
@@ -783,7 +796,23 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     if (lastWarnedRemoteSref != activeRemoteRef) {
                         lastWarnedRemoteSref = activeRemoteRef
-                        showRemoteSwitchWarning()
+                        val oppositeIp = oppositeSatelliteIp(satIp)
+                        val canAutoSwitch = useAutoSwitchOnRemote &&
+                            oppositeIp != null &&
+                            (now - lastAutoSatelliteSwitchTimeMs >= 20_000L)
+                        if (canAutoSwitch && oppositeIp != null) {
+                            lastAutoSatelliteSwitchTimeMs = now
+                            val fromLabel = satLabel(satIp)
+                            val toLabel = satLabel(oppositeIp)
+                            showRemoteSwitchWarning("Na $fromLabel někdo přepnul – přepínám na $toLabel...")
+                            switchToSatellite(
+                                newIp = oppositeIp,
+                                preferredChannelSref = expectedSref,
+                                keepWarningBanner = true
+                            )
+                        } else {
+                            showRemoteSwitchWarning()
+                        }
                     }
                 } else if (activeRemoteRef != null && activeRemoteRef.equals(expectedSref, ignoreCase = true)) {
                     lastWarnedRemoteSref = null
@@ -1217,7 +1246,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadData() {
+    private fun loadData(
+        preferredChannelSref: String? = null,
+        keepWarningBanner: Boolean = false
+    ) {
         showStatus("Připojuji k ${satFullLabel(satIp)} ...")
         scope.launch {
             try {
@@ -1234,21 +1266,40 @@ class MainActivity : AppCompatActivity() {
 
                 var matchedBouquet = -1
                 var matchedChannel = -1
-                if (!currentSatRef.isNullOrEmpty()) {
+                var alreadyTuned = false
+
+                // 1) If switching due to remote switch, try to keep watching the same channel on the opposite receiver
+                if (!preferredChannelSref.isNullOrEmpty()) {
+                    outerPref@ for (bi in bouquets.indices) {
+                        val chs = bouquets[bi].channels
+                        for (ci in chs.indices) {
+                            if (chs[ci].sref.equals(preferredChannelSref, ignoreCase = true)) {
+                                matchedBouquet = bi
+                                matchedChannel = ci
+                                alreadyTuned = !currentSatRef.isNullOrEmpty() &&
+                                    currentSatRef.equals(preferredChannelSref, ignoreCase = true)
+                                break@outerPref
+                            }
+                        }
+                    }
+                }
+
+                // 2) Otherwise match whatever channel the receiver is currently tuned to
+                if (matchedBouquet < 0 && !currentSatRef.isNullOrEmpty()) {
                     outer@ for (bi in bouquets.indices) {
                         val chs = bouquets[bi].channels
                         for (ci in chs.indices) {
                             if (chs[ci].sref.equals(currentSatRef, ignoreCase = true)) {
                                 matchedBouquet = bi
                                 matchedChannel = ci
+                                alreadyTuned = true
                                 break@outer
                             }
                         }
                     }
                 }
 
-                val alreadyTuned = matchedBouquet >= 0 && matchedChannel >= 0
-                if (alreadyTuned) {
+                if (matchedBouquet >= 0 && matchedChannel >= 0) {
                     currentBouquetIndex = matchedBouquet
                     currentChannelIndex = matchedChannel
                 } else {
@@ -1260,7 +1311,7 @@ class MainActivity : AppCompatActivity() {
 
                 showStatus(null)
                 refreshBouquetUi()
-                playCurrentChannel(skipZap = alreadyTuned)
+                playCurrentChannel(skipZap = alreadyTuned, keepWarningBanner = keepWarningBanner)
                 loadBouquetEpgFromCacheAndNetwork(quickNowNextDelayMs = 2000L, networkDelayMs = 45_000L)
             } catch (e: Exception) {
                 showStatus("Chyba připojení k ${satFullLabel(satIp)}: ${e.message}\n(Stiskněte MENU pro výběr IP)")
@@ -1393,15 +1444,20 @@ class MainActivity : AppCompatActivity() {
         epgChannelAdapter.setChannels(bouquet.channels, epgMap, currentChannelIndex)
     }
 
-    private fun playCurrentChannel(skipZap: Boolean = false) {
+    private fun playCurrentChannel(
+        skipZap: Boolean = false,
+        keepWarningBanner: Boolean = false
+    ) {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         val channel = bouquet.channels.getOrNull(currentChannelIndex) ?: return
 
         currentPlayingSref = channel.sref
         lastLocalTuneTimeMs = System.currentTimeMillis()
         lastWarnedRemoteSref = null
-        remoteWarningText.visibility = View.GONE
-        uiHandler.removeCallbacks(hideWarningRunnable)
+        if (!keepWarningBanner) {
+            remoteWarningText.visibility = View.GONE
+            uiHandler.removeCallbacks(hideWarningRunnable)
+        }
 
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putInt(KEY_BOUQUET, currentBouquetIndex)
@@ -1621,9 +1677,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.14"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.15"
         } catch (_: Exception) {
-            "2.14"
+            "2.15"
         }
     }
 
@@ -1637,7 +1693,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            25L
+            26L
         }
     }
 
@@ -1791,20 +1847,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun switchToSatellite(newIp: String) {
+    private fun switchToSatellite(
+        newIp: String,
+        preferredChannelSref: String? = null,
+        keepWarningBanner: Boolean = false
+    ) {
         if (newIp.isBlank()) return
         stopSideAutoScroll()
         satIp = newIp.trim()
         currentPlayingSref = null
         lastWarnedRemoteSref = null
-        remoteWarningText.visibility = View.GONE
+        if (!keepWarningBanner) {
+            remoteWarningText.visibility = View.GONE
+            uiHandler.removeCallbacks(hideWarningRunnable)
+        }
         bouquets = emptyList()
         epgMap = mutableMapOf()
         sideOverlayContainer.visibility = View.GONE
         epgOverlay.visibility = View.GONE
         osdPanel.visibility = View.GONE
         mediaPlayer.stop()
-        loadData()
+        loadData(
+            preferredChannelSref = preferredChannelSref,
+            keepWarningBanner = keepWarningBanner
+        )
     }
 
     private fun showIpAndSettingsDialog() {
@@ -1937,12 +2003,19 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, dp(6))
         }
 
+        val autoSwitchRemoteCheck = CheckBox(this).apply {
+            text = "Při ručním přepnutí na satelitu přepnout na druhý satelit"
+            isChecked = useAutoSwitchOnRemote
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
         container.addView(ipLabel)
         container.addView(ipInput)
         container.addView(zapCheck)
         container.addView(hwCheck)
         container.addView(extEpgCheck)
         container.addView(detailEpgCheck)
+        container.addView(autoSwitchRemoteCheck)
 
         // Default startup IP selector at the bottom of Menu
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -2070,6 +2143,7 @@ class MainActivity : AppCompatActivity() {
                 val newHw = hwCheck.isChecked
                 val newExtEpg = extEpgCheck.isChecked
                 val newDetailEpg = detailEpgCheck.isChecked
+                val newAutoSwitchRemote = autoSwitchRemoteCheck.isChecked
                 val chosenDefaultIp = if (defIpGroup.checkedRadioButtonId == rbMarek.id) IP_MAREK else IP_MARCI
                 val chosenCacheMs = when (bufGroup.checkedRadioButtonId) {
                     rbBuf150.id -> 150
@@ -2088,6 +2162,7 @@ class MainActivity : AppCompatActivity() {
                 streamCacheMs = chosenCacheMs
                 useExtendedEpg = newExtEpg
                 useEpgDetail = newDetailEpg
+                useAutoSwitchOnRemote = newAutoSwitchRemote
 
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_ZAP, useZap)
@@ -2095,6 +2170,7 @@ class MainActivity : AppCompatActivity() {
                     .putInt(KEY_STREAM_CACHE_MS, streamCacheMs)
                     .putBoolean(KEY_EXTENDED_EPG, useExtendedEpg)
                     .putBoolean(KEY_EPG_DETAIL, useEpgDetail)
+                    .putBoolean(KEY_AUTO_SWITCH_REMOTE, useAutoSwitchOnRemote)
                     .putString(KEY_DEFAULT_IP, chosenDefaultIp)
                     .apply()
 
