@@ -906,6 +906,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (detail.now != null || detail.nextList.isNotEmpty()) {
                         epgMap[channel.sref] = detail
+                        adapter.updateEpgOnly(epgMap)
+                        epgChannelAdapter.updateEpgOnly(epgMap)
                         if (focusedSideIndex == index && sideOverlayContainer.visibility == View.VISIBLE) {
                             renderSideEpgList(detail)
                         }
@@ -1588,9 +1590,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.11"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.12"
         } catch (_: Exception) {
-            "2.11"
+            "2.12"
         }
     }
 
@@ -1604,7 +1606,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            22L
+            23L
         }
     }
 
