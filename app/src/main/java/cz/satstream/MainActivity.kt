@@ -233,13 +233,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setBouquetHeaderFocused(focused: Boolean) {
+        sideInBouquetHeader = focused
+        if (::bouquetTitle.isInitialized) {
+            bouquetTitle.isFocusable = focused
+            bouquetTitle.isFocusableInTouchMode = focused
+        }
+        updateBouquetTitleFocusUi()
+    }
+
     private fun closeSideOverlay() {
         stopSideAutoScroll()
         cancelSideInactivityTimer()
         detailScrollJob?.cancel()
         sideInEpgPane = false
-        sideInBouquetHeader = false
-        updateBouquetTitleFocusUi()
+        setBouquetHeaderFocused(false)
         sideOverlayContainer.visibility = View.GONE
     }
 
@@ -376,14 +384,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(2), dp(8), dp(10))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            isFocusable = true
-            isFocusableInTouchMode = true
-            setOnFocusChangeListener { _, hasFocus ->
-                if (hasFocus && sideOverlayContainer.visibility == View.VISIBLE && !sideInEpgPane) {
-                    sideInBouquetHeader = true
-                    updateBouquetTitleFocusUi()
-                }
-            }
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
         channelPanel.addView(bouquetTitle)
 
@@ -1651,13 +1653,11 @@ class MainActivity : AppCompatActivity() {
         epgMap = mutableMapOf()
         refreshBouquetUi()
         if (forEpgOverlay) {
-            sideInBouquetHeader = false
-            updateBouquetTitleFocusUi()
+            setBouquetHeaderFocused(false)
             focusInRecycler(epgChannelRecycler, 0)
             updateEpgDetailPane(0)
         } else if (keepFocusOnBouquetHeader) {
-            sideInBouquetHeader = true
-            updateBouquetTitleFocusUi()
+            setBouquetHeaderFocused(true)
             bouquetTitle.requestFocus()
             bouquetTitle.post {
                 if (sideInBouquetHeader && sideOverlayContainer.visibility == View.VISIBLE) {
@@ -1666,8 +1666,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (useExtendedEpg) updateSideEpgBox(0)
         } else {
-            sideInBouquetHeader = false
-            updateBouquetTitleFocusUi()
+            setBouquetHeaderFocused(false)
             focusInRecycler(recyclerView, 0)
             if (useExtendedEpg) updateSideEpgBox(0)
         }
@@ -1682,21 +1681,25 @@ class MainActivity : AppCompatActivity() {
         osdPanel.visibility = View.GONE
         epgOverlay.visibility = View.GONE
         sideInEpgPane = false
-        sideInBouquetHeader = false
-        updateBouquetTitleFocusUi()
+        setBouquetHeaderFocused(false)
+
+        val targetIdx = currentChannelIndex.coerceIn(0, (bouquets.getOrNull(currentBouquetIndex)?.channels?.lastIndex ?: 0).coerceAtLeast(0))
+        focusedSideIndex = targetIdx
+
+        pruneExpiredEpgInMemory()
+        adapter.updateEpgOnly(epgMap)
+        adapter.setActiveIndex(targetIdx)
+        (recyclerView.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(targetIdx, dp(120))
+
         sideOverlayContainer.visibility = View.VISIBLE
         sideRightColumn.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
         sideEpgPanel.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
         sideDetailPanel.visibility = if (useExtendedEpg && useEpgDetail) View.VISIBLE else View.GONE
-        focusedSideIndex = currentChannelIndex
         resetSideInactivityTimer()
 
-        pruneExpiredEpgInMemory()
-        adapter.updateEpgOnly(epgMap)
-        adapter.setActiveIndex(currentChannelIndex)
-        focusInRecycler(recyclerView, currentChannelIndex)
+        focusInRecycler(recyclerView, targetIdx)
         if (useExtendedEpg) {
-            updateSideEpgBox(currentChannelIndex)
+            updateSideEpgBox(targetIdx)
         }
         loadBouquetEpgFromCacheAndNetwork()
     }
@@ -1706,8 +1709,7 @@ class MainActivity : AppCompatActivity() {
         if (bouquet.channels.isEmpty()) return
 
         if (sideInBouquetHeader) {
-            sideInBouquetHeader = false
-            updateBouquetTitleFocusUi()
+            setBouquetHeaderFocused(false)
             val targetIdx = if (delta > 0) 0 else bouquet.channels.lastIndex
             focusedSideIndex = targetIdx
             focusInRecycler(recyclerView, targetIdx)
@@ -1719,8 +1721,7 @@ class MainActivity : AppCompatActivity() {
 
         if (delta < 0 && focusedSideIndex == 0) {
             stopSideAutoScroll()
-            sideInBouquetHeader = true
-            updateBouquetTitleFocusUi()
+            setBouquetHeaderFocused(true)
             bouquetTitle.requestFocus()
             return
         }
@@ -1763,7 +1764,8 @@ class MainActivity : AppCompatActivity() {
             vh.itemView.requestFocus()
         } else {
             rv.post {
-                rv.findViewHolderForAdapterPosition(index)?.itemView?.requestFocus()
+                val target = if (rv === recyclerView && !sideInBouquetHeader) focusedSideIndex else index
+                rv.findViewHolderForAdapterPosition(target)?.itemView?.requestFocus()
             }
         }
     }
@@ -1815,9 +1817,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.19"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.20"
         } catch (_: Exception) {
-            "2.19"
+            "2.20"
         }
     }
 
@@ -1831,7 +1833,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            30L
+            31L
         }
     }
 
@@ -2422,6 +2424,34 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun jumpToFirstChannel() {
+        val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
+        if (bouquet.channels.isEmpty()) return
+
+        if (epgOverlay.visibility == View.VISIBLE) {
+            focusedEpgIndex = 0
+            focusInRecycler(epgChannelRecycler, 0)
+            updateEpgDetailPane(0)
+            return
+        }
+
+        if (sideOverlayContainer.visibility == View.VISIBLE) {
+            stopSideAutoScroll()
+            sideInEpgPane = false
+            setBouquetHeaderFocused(false)
+            focusedSideIndex = 0
+            focusInRecycler(recyclerView, 0)
+            if (useExtendedEpg) {
+                updateSideEpgBox(0)
+            }
+            resetSideInactivityTimer()
+            return
+        }
+
+        currentChannelIndex = 0
+        playCurrentChannel()
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val digit = when (keyCode) {
             in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> keyCode - KeyEvent.KEYCODE_0
@@ -2465,6 +2495,12 @@ class MainActivity : AppCompatActivity() {
         // P+ acts as Exit / Step one level up without ever closing the app
         if (keyCode == KeyEvent.KEYCODE_PAGE_UP || keyCode == KeyEvent.KEYCODE_CHANNEL_UP) {
             handleStepBackWithoutExit()
+            return true
+        }
+
+        // P- jumps directly to position 1 (channel #1 in current bouquet)
+        if (keyCode == KeyEvent.KEYCODE_PAGE_DOWN || keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN) {
+            jumpToFirstChannel()
             return true
         }
 
@@ -2575,10 +2611,7 @@ class MainActivity : AppCompatActivity() {
                         super.onKeyDown(keyCode, event)
                     }
                 }
-                KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
-                    switchBouquet(1, forEpgOverlay = false)
-                    true
-                }
+
                 KeyEvent.KEYCODE_BACK -> {
                     closeSideOverlay()
                     true
@@ -2609,14 +2642,16 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
-                openChannelList()
+                if (event == null || event.repeatCount == 0) {
+                    openChannelList()
+                }
                 true
             }
             KeyEvent.KEYCODE_DPAD_LEFT -> {
                 switchChannel(-1)
                 true
             }
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
                 switchChannel(1)
                 true
             }
@@ -2809,6 +2844,14 @@ class MainActivity : AppCompatActivity() {
                         onFocus(pos)
                     }
                 }
+            }
+            if (position == focusedSideIndex &&
+                sideOverlayContainer.visibility == View.VISIBLE &&
+                !sideInBouquetHeader &&
+                !sideInEpgPane &&
+                !holder.container.hasFocus()
+            ) {
+                holder.container.requestFocus()
             }
         }
 
