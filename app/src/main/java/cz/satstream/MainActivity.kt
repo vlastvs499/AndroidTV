@@ -70,7 +70,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_EPG_DETAIL = "use_epg_detail"
         private const val KEY_AUTO_SWITCH_REMOTE = "auto_switch_opposite_on_remote"
         private const val KEY_TUNE_ORIGINAL_ON_BOX_SWITCH = "tune_original_on_box_switch"
-        private const val EPG_CACHE_TTL_MS = 10L * 60L * 60L * 1000L
+        private const val EPG_CACHE_TTL_MS = 20L * 60L * 60L * 1000L
         private const val SIDE_INACTIVITY_MS = 25_000L
         private const val KEY_DEFAULT_IP = "default_sat_ip"
         private const val IP_MAREK = "192.168.1.110"
@@ -1390,7 +1390,7 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
 
-            // Phase 2: Full Multi-EPG (40 shows + descriptions) saved into 10h local cache
+            // Phase 2: Full Multi-EPG (40 shows + descriptions) saved into 20h local cache
             if (networkDelayMs > 0L && !forceRefresh) {
                 delay(networkDelayMs)
             }
@@ -1680,9 +1680,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.16"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.17"
         } catch (_: Exception) {
-            "2.16"
+            "2.17"
         }
     }
 
@@ -1696,7 +1696,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            27L
+            28L
         }
     }
 
