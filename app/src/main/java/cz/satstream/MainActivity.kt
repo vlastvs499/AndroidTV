@@ -120,6 +120,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sideDetailScroll: ScrollView
     private var focusedSideIndex: Int = 0
     private var sideInEpgPane: Boolean = false
+    private var sideInBouquetHeader: Boolean = false
     private var sideEpgEvents: List<EpgEvent> = emptyList()
     private var sideEpgSelectedIndex: Int = 0
 
@@ -218,11 +219,27 @@ class MainActivity : AppCompatActivity() {
         uiHandler.removeCallbacks(sideInactivityRunnable)
     }
 
+    private fun updateBouquetTitleFocusUi() {
+        if (!::bouquetTitle.isInitialized) return
+        if (sideInBouquetHeader) {
+            bouquetTitle.setTextColor(Color.WHITE)
+            bouquetTitle.background = GradientDrawable().apply {
+                setColor(0xFF1E88E5.toInt())
+                cornerRadius = dp(8).toFloat()
+            }
+        } else {
+            bouquetTitle.setTextColor(0xFF64B5F6.toInt())
+            bouquetTitle.background = null
+        }
+    }
+
     private fun closeSideOverlay() {
         stopSideAutoScroll()
         cancelSideInactivityTimer()
         detailScrollJob?.cancel()
         sideInEpgPane = false
+        sideInBouquetHeader = false
+        updateBouquetTitleFocusUi()
         sideOverlayContainer.visibility = View.GONE
     }
 
@@ -359,6 +376,14 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(2), dp(8), dp(10))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus && sideOverlayContainer.visibility == View.VISIBLE && !sideInEpgPane) {
+                    sideInBouquetHeader = true
+                    updateBouquetTitleFocusUi()
+                }
+            }
         }
         channelPanel.addView(bouquetTitle)
 
@@ -369,9 +394,11 @@ class MainActivity : AppCompatActivity() {
                 playCurrentChannel()
             },
             onFocus = { index ->
-                focusedSideIndex = index
-                if (useExtendedEpg) {
-                    updateSideEpgBox(index)
+                if (!sideInBouquetHeader) {
+                    focusedSideIndex = index
+                    if (useExtendedEpg) {
+                        updateSideEpgBox(index)
+                    }
                 }
             }
         )
@@ -1610,7 +1637,11 @@ class MainActivity : AppCompatActivity() {
         playCurrentChannel()
     }
 
-    private fun switchBouquet(delta: Int, forEpgOverlay: Boolean = false) {
+    private fun switchBouquet(
+        delta: Int,
+        forEpgOverlay: Boolean = false,
+        keepFocusOnBouquetHeader: Boolean = false
+    ) {
         if (bouquets.isEmpty()) return
         stopSideAutoScroll()
         currentBouquetIndex = (currentBouquetIndex + delta + bouquets.size) % bouquets.size
@@ -1620,9 +1651,23 @@ class MainActivity : AppCompatActivity() {
         epgMap = mutableMapOf()
         refreshBouquetUi()
         if (forEpgOverlay) {
+            sideInBouquetHeader = false
+            updateBouquetTitleFocusUi()
             focusInRecycler(epgChannelRecycler, 0)
             updateEpgDetailPane(0)
+        } else if (keepFocusOnBouquetHeader) {
+            sideInBouquetHeader = true
+            updateBouquetTitleFocusUi()
+            bouquetTitle.requestFocus()
+            bouquetTitle.post {
+                if (sideInBouquetHeader && sideOverlayContainer.visibility == View.VISIBLE) {
+                    bouquetTitle.requestFocus()
+                }
+            }
+            if (useExtendedEpg) updateSideEpgBox(0)
         } else {
+            sideInBouquetHeader = false
+            updateBouquetTitleFocusUi()
             focusInRecycler(recyclerView, 0)
             if (useExtendedEpg) updateSideEpgBox(0)
         }
@@ -1637,6 +1682,8 @@ class MainActivity : AppCompatActivity() {
         osdPanel.visibility = View.GONE
         epgOverlay.visibility = View.GONE
         sideInEpgPane = false
+        sideInBouquetHeader = false
+        updateBouquetTitleFocusUi()
         sideOverlayContainer.visibility = View.VISIBLE
         sideRightColumn.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
         sideEpgPanel.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
@@ -1657,6 +1704,27 @@ class MainActivity : AppCompatActivity() {
     private fun moveSideSelection(delta: Int) {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         if (bouquet.channels.isEmpty()) return
+
+        if (sideInBouquetHeader) {
+            sideInBouquetHeader = false
+            updateBouquetTitleFocusUi()
+            val targetIdx = if (delta > 0) 0 else bouquet.channels.lastIndex
+            focusedSideIndex = targetIdx
+            focusInRecycler(recyclerView, targetIdx)
+            if (useExtendedEpg) {
+                updateSideEpgBox(targetIdx)
+            }
+            return
+        }
+
+        if (delta < 0 && focusedSideIndex == 0) {
+            stopSideAutoScroll()
+            sideInBouquetHeader = true
+            updateBouquetTitleFocusUi()
+            bouquetTitle.requestFocus()
+            return
+        }
+
         val nextIdx = (focusedSideIndex + delta + bouquet.channels.size) % bouquet.channels.size
         focusedSideIndex = nextIdx
         focusInRecycler(recyclerView, nextIdx)
@@ -1747,9 +1815,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.18"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.19"
         } catch (_: Exception) {
-            "2.18"
+            "2.19"
         }
     }
 
@@ -1763,7 +1831,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            29L
+            30L
         }
     }
 
@@ -2478,7 +2546,9 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (useExtendedEpg && sideEpgEvents.isNotEmpty()) {
+                    if (sideInBouquetHeader) {
+                        switchBouquet(1, forEpgOverlay = false, keepFocusOnBouquetHeader = true)
+                    } else if (useExtendedEpg && sideEpgEvents.isNotEmpty()) {
                         stopSideAutoScroll()
                         sideInEpgPane = true
                         sideEpgSelectedIndex = 0
@@ -2490,8 +2560,20 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    switchBouquet(-1, forEpgOverlay = false)
+                    if (sideInBouquetHeader) {
+                        switchBouquet(-1, forEpgOverlay = false, keepFocusOnBouquetHeader = true)
+                    } else {
+                        switchBouquet(-1, forEpgOverlay = false)
+                    }
                     true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    if (sideInBouquetHeader) {
+                        moveSideSelection(1)
+                        true
+                    } else {
+                        super.onKeyDown(keyCode, event)
+                    }
                 }
                 KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
                     switchBouquet(1, forEpgOverlay = false)
