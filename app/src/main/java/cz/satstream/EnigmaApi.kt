@@ -88,6 +88,27 @@ object EnigmaApi {
         }
     }
 
+    fun restartSoftcam(ip: String): Boolean {
+        val endpoints = listOf(
+            "http://$ip/api/restartsoftcam",
+            "http://$ip/web/restartsoftcam"
+        )
+        for (url in endpoints) {
+            try {
+                val body = httpGet(url, readTimeoutMs = 5000)
+                if (body.contains("\"result\":true", ignoreCase = true) ||
+                    body.contains("<e2state>True</e2state>", ignoreCase = true) ||
+                    body.isNotBlank()
+                ) {
+                    return true
+                }
+            } catch (_: Exception) {
+                // Try fallback endpoint
+            }
+        }
+        return false
+    }
+
     fun fetchCurrentServiceRef(ip: String): String? {
         return try {
             val body = httpGet("http://$ip/api/getcurrent", readTimeoutMs = 5000)

@@ -70,6 +70,9 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_EPG_DETAIL = "use_epg_detail"
         private const val KEY_AUTO_SWITCH_REMOTE = "auto_switch_opposite_on_remote"
         private const val KEY_TUNE_ORIGINAL_ON_BOX_SWITCH = "tune_original_on_box_switch"
+        private const val KEY_AUTO_RESTART_OSCAM = "auto_restart_oscam"
+        private const val STREAM_START_TIMEOUT_MS = 6000L
+        private const val OSCAM_RESTART_COOLDOWN_MS = 30_000L
         private const val EPG_CACHE_TTL_MS = 20L * 60L * 60L * 1000L
         private const val SIDE_INACTIVITY_MS = 25_000L
         private const val KEY_DEFAULT_IP = "default_sat_ip"
@@ -88,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
 
     private var playJob: Job? = null
+    private var streamWatchdogJob: Job? = null
     private var channelEpgJob: Job? = null
     private var bouquetEpgJob: Job? = null
     private var focusedEpgJob: Job? = null
@@ -156,6 +160,12 @@ class MainActivity : AppCompatActivity() {
     private var useEpgDetail: Boolean = true
     private var useAutoSwitchOnRemote: Boolean = true
     private var useTuneOriginalOnBoxSwitch: Boolean = false
+    private var useAutoRestartOscam: Boolean = true
+
+    @Volatile
+    private var streamVideoStarted: Boolean = false
+    private var lastOscamRestartTimeMs: Long = 0L
+    private var lastOscamRestartIp: String = ""
     private var bouquets: List<Bouquet> = emptyList()
     private var currentBouquetIndex: Int = 0
     private var currentChannelIndex: Int = 0
@@ -237,6 +247,7 @@ class MainActivity : AppCompatActivity() {
         useEpgDetail = prefs.getBoolean(KEY_EPG_DETAIL, true)
         useAutoSwitchOnRemote = prefs.getBoolean(KEY_AUTO_SWITCH_REMOTE, true)
         useTuneOriginalOnBoxSwitch = prefs.getBoolean(KEY_TUNE_ORIGINAL_ON_BOX_SWITCH, false)
+        useAutoRestartOscam = prefs.getBoolean(KEY_AUTO_RESTART_OSCAM, true)
 
         buildUi()
         initVlc()
@@ -1229,10 +1240,27 @@ class MainActivity : AppCompatActivity() {
         }
         libVLC = LibVLC(this, args)
         mediaPlayer = MediaPlayer(libVLC)
+        mediaPlayer.setEventListener { event ->
+            when (event.type) {
+                MediaPlayer.Event.Vout -> {
+                    if (event.voutCount > 0) {
+                        streamVideoStarted = true
+                    }
+                }
+                MediaPlayer.Event.TimeChanged -> {
+                    val hasVideoTrack = (mediaPlayer.videoTracks?.count { it.id != -1 } ?: 0) > 0
+                    if (!hasVideoTrack && event.timeChanged > 1000L) {
+                        streamVideoStarted = true
+                    }
+                }
+            }
+        }
         mediaPlayer.attachViews(videoLayout, null, false, false)
     }
 
     private fun reinitVlc() {
+        streamWatchdogJob?.cancel()
+        streamVideoStarted = false
         mediaPlayer.stop()
         mediaPlayer.detachViews()
         mediaPlayer.release()
@@ -1449,11 +1477,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun playCurrentChannel(
         skipZap: Boolean = false,
-        keepWarningBanner: Boolean = false
+        keepWarningBanner: Boolean = false,
+        isOscamRetry: Boolean = false
     ) {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         val channel = bouquet.channels.getOrNull(currentChannelIndex) ?: return
 
+        streamWatchdogJob?.cancel()
+        streamVideoStarted = false
         currentPlayingSref = channel.sref
         lastLocalTuneTimeMs = System.currentTimeMillis()
         lastWarnedRemoteSref = null
@@ -1476,6 +1507,7 @@ class MainActivity : AppCompatActivity() {
         channelEpgJob?.cancel()
         sideEpgJob?.cancel()
         focusedEpgJob?.cancel()
+        streamWatchdogJob?.cancel()
         playJob?.cancel()
 
         playJob = scope.launch {
@@ -1522,6 +1554,41 @@ class MainActivity : AppCompatActivity() {
             mediaPlayer.media = media
             media.release()
             mediaPlayer.play()
+
+            // Background watchdog: if video stream does not start within 6s, restart OSCam and re-tune once
+            if (useAutoRestartOscam && !isOscamRetry) {
+                val watchedSref = channel.sref
+                val watchedIp = satIp
+                streamWatchdogJob = scope.launch {
+                    delay(STREAM_START_TIMEOUT_MS)
+                    if (!isActive || streamVideoStarted) return@launch
+                    if (currentPlayingSref != watchedSref || satIp != watchedIp) return@launch
+
+                    val now = System.currentTimeMillis()
+                    if (lastOscamRestartIp == watchedIp && now - lastOscamRestartTimeMs < OSCAM_RESTART_COOLDOWN_MS) {
+                        return@launch
+                    }
+                    lastOscamRestartTimeMs = now
+                    lastOscamRestartIp = watchedIp
+                    lastLocalTuneTimeMs = now
+
+                    showStatus("Stream nenajel – restartuji OSCam (${satLabel(watchedIp)})...")
+                    withContext(Dispatchers.IO) {
+                        EnigmaApi.restartSoftcam(watchedIp)
+                    }
+                    delay(2800L)
+                    if (!isActive || streamVideoStarted || currentPlayingSref != watchedSref || satIp != watchedIp) {
+                        showStatus(null)
+                        return@launch
+                    }
+                    lastLocalTuneTimeMs = System.currentTimeMillis()
+                    playCurrentChannel(
+                        skipZap = false,
+                        keepWarningBanner = keepWarningBanner,
+                        isOscamRetry = true
+                    )
+                }
+            }
 
             // Resume background Now/Next EPG for all channels 2s after stream starts if any are missing
             val curBouquet = bouquets.getOrNull(currentBouquetIndex)
@@ -1680,9 +1747,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.17"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.18"
         } catch (_: Exception) {
-            "2.17"
+            "2.18"
         }
     }
 
@@ -1696,7 +1763,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            28L
+            29L
         }
     }
 
@@ -1856,6 +1923,8 @@ class MainActivity : AppCompatActivity() {
         keepWarningBanner: Boolean = false
     ) {
         if (newIp.isBlank()) return
+        streamWatchdogJob?.cancel()
+        streamVideoStarted = false
         stopSideAutoScroll()
         satIp = newIp.trim()
         currentPlayingSref = null
@@ -2018,6 +2087,12 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, dp(6))
         }
 
+        val autoRestartOscamCheck = CheckBox(this).apply {
+            text = "Restartovat OSCam, pokud stream nenajede do 6 s"
+            isChecked = useAutoRestartOscam
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
         container.addView(ipLabel)
         container.addView(ipInput)
         container.addView(zapCheck)
@@ -2026,6 +2101,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(detailEpgCheck)
         container.addView(autoSwitchRemoteCheck)
         container.addView(tuneOriginalOnBoxSwitchCheck)
+        container.addView(autoRestartOscamCheck)
 
         // Default startup IP selector at the bottom of Menu
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -2155,6 +2231,7 @@ class MainActivity : AppCompatActivity() {
                 val newDetailEpg = detailEpgCheck.isChecked
                 val newAutoSwitchRemote = autoSwitchRemoteCheck.isChecked
                 val newTuneOriginalOnBoxSwitch = tuneOriginalOnBoxSwitchCheck.isChecked
+                val newAutoRestartOscam = autoRestartOscamCheck.isChecked
                 val chosenDefaultIp = if (defIpGroup.checkedRadioButtonId == rbMarek.id) IP_MAREK else IP_MARCI
                 val chosenCacheMs = when (bufGroup.checkedRadioButtonId) {
                     rbBuf150.id -> 150
@@ -2175,6 +2252,7 @@ class MainActivity : AppCompatActivity() {
                 useEpgDetail = newDetailEpg
                 useAutoSwitchOnRemote = newAutoSwitchRemote
                 useTuneOriginalOnBoxSwitch = newTuneOriginalOnBoxSwitch
+                useAutoRestartOscam = newAutoRestartOscam
 
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_ZAP, useZap)
@@ -2184,6 +2262,7 @@ class MainActivity : AppCompatActivity() {
                     .putBoolean(KEY_EPG_DETAIL, useEpgDetail)
                     .putBoolean(KEY_AUTO_SWITCH_REMOTE, useAutoSwitchOnRemote)
                     .putBoolean(KEY_TUNE_ORIGINAL_ON_BOX_SWITCH, useTuneOriginalOnBoxSwitch)
+                    .putBoolean(KEY_AUTO_RESTART_OSCAM, useAutoRestartOscam)
                     .putString(KEY_DEFAULT_IP, chosenDefaultIp)
                     .apply()
 
@@ -2492,6 +2571,7 @@ class MainActivity : AppCompatActivity() {
         cancelSideInactivityTimer()
         detailScrollJob?.cancel()
         cancelOkLongPress()
+        streamWatchdogJob?.cancel()
         playJob?.cancel()
         remoteMonitorJob?.cancel()
         mediaPlayer.stop()
