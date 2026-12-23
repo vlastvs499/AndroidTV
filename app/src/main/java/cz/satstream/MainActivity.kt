@@ -55,6 +55,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -83,6 +84,10 @@ class MainActivity : AppCompatActivity() {
         private const val DEFAULT_STREAM_CACHE_MS = 200
         private const val AUDIO_LANG_PREF = "ces,cze,cs,slk,slo,sk"
         private const val OK_LONG_PRESS_MS = 550L
+        private val PAREN_BLOCK_REGEX = Regex("\\(([^()]{1,60})\\)")
+        private val EXACT_YEAR_REGEX = Regex("^(19\\d{2}|20\\d{2})$")
+        private val YEAR_TOKEN_REGEX = Regex("(?<![0-9])(19\\d{2}|20\\d{2})(?![0-9])")
+        private val YEAR_RANGE_REGEX = Regex("(?<![0-9])(?:19\\d{2}|20\\d{2})\\s*[-–—]\\s*(?:19\\d{2}|20\\d{2})(?![0-9])")
         private const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/vlastvs499/AndroidTV/releases/latest"
     }
 
@@ -1817,9 +1822,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.21"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.22"
         } catch (_: Exception) {
-            "2.21"
+            "2.22"
         }
     }
 
@@ -1833,7 +1838,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            32L
+            33L
         }
     }
 
@@ -2716,6 +2721,30 @@ class MainActivity : AppCompatActivity() {
         libVLC.release()
     }
 
+    private fun extractProductionYear(description: String): String? {
+        if (description.isBlank()) return null
+        val maxYear = maxOf(2027, Calendar.getInstance().get(Calendar.YEAR) + 1)
+        val parenContents = PAREN_BLOCK_REGEX.findAll(description).map { it.groupValues[1].trim() }.toList()
+        if (parenContents.isEmpty()) return null
+
+        // Pass 1: exact (YYYY)
+        for (inner in parenContents) {
+            val match = EXACT_YEAR_REGEX.matchEntire(inner) ?: continue
+            val year = match.groupValues[1].toIntOrNull() ?: continue
+            if (year in 1900..maxYear) return "($year)"
+        }
+
+        // Pass 2: (Country, YYYY) or similar metadata inside parentheses, ignoring year ranges
+        for (inner in parenContents) {
+            if (inner.contains("roce", ignoreCase = true) || inner.contains("roku", ignoreCase = true)) continue
+            if (YEAR_RANGE_REGEX.containsMatchIn(inner)) continue
+            val match = YEAR_TOKEN_REGEX.find(inner) ?: continue
+            val year = match.groupValues[1].toIntOrNull() ?: continue
+            if (year in 1900..maxYear) return "($year)"
+        }
+        return null
+    }
+
     // Side Channel List Adapter
     private inner class ChannelAdapter(
         private val onSelect: (Int) -> Unit,
@@ -2758,6 +2787,7 @@ class MainActivity : AppCompatActivity() {
             val title: TextView,
             val endTimeText: TextView,
             val epgText: TextView,
+            val yearText: TextView,
             val bar: ProgressBar
         ) : RecyclerView.ViewHolder(container)
 
@@ -2810,23 +2840,38 @@ class MainActivity : AppCompatActivity() {
             topRow.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             topRow.addView(endTimeText)
 
+            val epgRow = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             val epgText = TextView(parent.context).apply {
                 setTextColor(0xFFCFD8DC.toInt())
                 textSize = 13f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
+            val yearText = TextView(parent.context).apply {
+                setTextColor(Color.WHITE)
+                textSize = 13f
+                gravity = Gravity.END
+                setPadding(dp(8), 0, 0, 0)
+                maxLines = 1
+                visibility = View.GONE
+            }
+            epgRow.addView(epgText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            epgRow.addView(yearText)
+
             val bar = ProgressBar(parent.context, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 100
             }
 
             box.addView(topRow)
-            box.addView(epgText)
+            box.addView(epgRow)
             box.addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(4)).apply {
                 topMargin = dp(3)
             })
 
-            return VH(box, title, endTimeText, epgText, bar)
+            return VH(box, title, endTimeText, epgText, yearText, bar)
         }
 
         override fun onBindViewHolder(holder: VH, position: Int) {
@@ -2873,12 +2918,22 @@ class MainActivity : AppCompatActivity() {
                 holder.endTimeText.text = "${timeFmt.format(Date(nowEv.beginSec * 1000L))} - ${timeFmt.format(Date(nowEv.endSec * 1000L))}"
                 holder.endTimeText.visibility = View.VISIBLE
                 holder.epgText.text = nowEv.title
+                val yearLabel = extractProductionYear(nowEv.description)
+                if (yearLabel != null) {
+                    holder.yearText.text = yearLabel
+                    holder.yearText.visibility = View.VISIBLE
+                } else {
+                    holder.yearText.text = ""
+                    holder.yearText.visibility = View.GONE
+                }
                 holder.bar.progress = nowEv.progress
                 holder.bar.visibility = View.VISIBLE
             } else {
                 holder.endTimeText.text = ""
                 holder.endTimeText.visibility = View.GONE
                 holder.epgText.text = ""
+                holder.yearText.text = ""
+                holder.yearText.visibility = View.GONE
                 holder.bar.visibility = View.GONE
             }
         }
