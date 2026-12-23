@@ -54,6 +54,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -90,8 +92,31 @@ class MainActivity : AppCompatActivity() {
         private val EXACT_YEAR_REGEX = Regex("^(19\\d{2}|20\\d{2})$")
         private val YEAR_TOKEN_REGEX = Regex("(?<![0-9])(19\\d{2}|20\\d{2})(?![0-9])")
         private val YEAR_RANGE_REGEX = Regex("(?<![0-9])(?:19\\d{2}|20\\d{2})\\s*[-–—]\\s*(?:19\\d{2}|20\\d{2})(?![0-9])")
+        private const val KEY_TMDB_API_KEY = "tmdb_api_key"
+        private const val KEY_USE_TMDB_LOOKUP = "use_tmdb_lookup"
+        private const val TMDB_KEY_EXTERNAL_FILE = "tmdb_key.txt"
+        private const val TMDB_SEARCH_MULTI_URL = "https://api.themoviedb.org/3/search/multi"
+        private const val TMDB_MAX_LOOKUPS_PER_PASS = 60
         private const val EPG_YEARS_CACHE_FILE = "epg_years.json"
         private val WHITESPACE_REGEX = Regex("\\s+")
+        private val COMBINING_MARKS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+        private val TRAILING_EPG_TAG_REGEX = Regex("\\s*(?:\\((?:\\d+(?:/\\d+)?|[RrPp]|[Hh][Dd]|[Aa][Dd]|[Ss][Tt]|[Cc][Cc]|[IiVvXx]{1,5})\\)|\\[[^\\]]{1,12}\\])\\s*$")
+        private val TRAILING_BROADCAST_SUFFIX_REGEX = Regex("\\s*(?:[-–—]\\s*(?:repríza|repriza|premiéra|premiera|opakování|opakovani)|\\(\\s*(?:repríza|repriza|premiéra|premiera)\\s*\\))\\s*$", RegexOption.IGNORE_CASE)
+        private val TRAILING_ROMAN_SEASON_REGEX = Regex("\\s+(?:X{1,3}(?:IX|IV|V?I{0,3})|IX|IV|V?I{1,3})\\.?\\s*$")
+        private val TMDB_SKIP_EXACT = setOf(
+            "zpravy", "pocasi", "udalosti", "udalosti v regionech", "udalosti komentare",
+            "televizni noviny", "odpoledni televizni noviny", "poledni televizni noviny",
+            "ranni televizni noviny", "sportovni noviny", "branky body vteriny",
+            "hlavni zpravy", "krimi zpravy", "ranni zpravy", "poledni zpravy",
+            "odpoledni zpravy", "vecerni zpravy", "teleshopping", "reklama",
+            "sportka", "eurojackpot", "stastnych deset", "losovani", "vysilaci pauza",
+            "studio 6", "studio ct24", "horizont ct24", "interview ct24",
+            "90 ct24", "devadesatka ct24", "ekonomika ct24", "regiony ct24"
+        )
+        private val TMDB_SKIP_PREFIXES = listOf(
+            "zpravy v ", "pocasi ", "teleshopping ", "losovani ", "primy prenos"
+        )
         private const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/vlastvs499/AndroidTV/releases/latest"
     }
 
@@ -108,17 +133,35 @@ class MainActivity : AppCompatActivity() {
     private var detailScrollJob: Job? = null
     private var remoteMonitorJob: Job? = null
     private var epgYearsSaveJob: Job? = null
+    private var tmdbLookupJob: Job? = null
 
     private data class CachedYearEntry(
         val year: String,
         val endSec: Long
     )
 
+    private enum class TmdbStatus { FOUND, NOT_FOUND, INVALID_KEY, NETWORK_ERROR }
+
+    private data class TmdbLookupResult(
+        val status: TmdbStatus,
+        val year: String? = null
+    )
+
+    private data class PendingTmdbShow(
+        val cleanTitle: String,
+        val cleanNorm: String,
+        val events: MutableList<Pair<String, EpgEvent>>,
+        var maxEndSec: Long
+    )
+
     private val epgYearsLock = Any()
     private val epgYearBySlot = ConcurrentHashMap<String, CachedYearEntry>()
     private val epgYearByTitle = ConcurrentHashMap<String, CachedYearEntry>()
+    private val epgYearMisses = ConcurrentHashMap<String, Long>()
     @Volatile
     private var epgYearsDirty: Boolean = false
+    @Volatile
+    private var tmdbInvalidKeyNotified: Boolean = false
 
     private lateinit var libVLC: LibVLC
     private lateinit var mediaPlayer: MediaPlayer
@@ -183,6 +226,8 @@ class MainActivity : AppCompatActivity() {
     private var useAutoSwitchOnRemote: Boolean = true
     private var useTuneOriginalOnBoxSwitch: Boolean = false
     private var useAutoRestartOscam: Boolean = true
+    private var useTmdbLookup: Boolean = true
+    private var tmdbApiKey: String = ""
 
     @Volatile
     private var streamVideoStarted: Boolean = false
@@ -294,6 +339,9 @@ class MainActivity : AppCompatActivity() {
         useAutoSwitchOnRemote = prefs.getBoolean(KEY_AUTO_SWITCH_REMOTE, true)
         useTuneOriginalOnBoxSwitch = prefs.getBoolean(KEY_TUNE_ORIGINAL_ON_BOX_SWITCH, false)
         useAutoRestartOscam = prefs.getBoolean(KEY_AUTO_RESTART_OSCAM, true)
+        useTmdbLookup = prefs.getBoolean(KEY_USE_TMDB_LOOKUP, true)
+        tmdbApiKey = prefs.getString(KEY_TMDB_API_KEY, "")?.trim() ?: ""
+        loadExternalTmdbKeyIfPresent()
 
         loadEpgYearsCacheFromDisk()
         buildUi()
@@ -1474,6 +1522,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         harvestYearsFromEpgMap(epgMap)
                         applyEpgToUi()
+                        scheduleTmdbYearLookup(delayMs = 2000L)
                     }
                 } catch (_: Exception) {
                     // Non-fatal; Phase 2 or single-channel fetch will retry
@@ -1481,6 +1530,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (cacheIsFresh && !forceRefresh) {
+                scheduleTmdbYearLookup(delayMs = 2500L)
                 return@launch
             }
 
@@ -1502,6 +1552,7 @@ class MainActivity : AppCompatActivity() {
                     epgMap = fresh.toMutableMap()
                     harvestYearsFromEpgMap(fresh)
                     applyEpgToUi()
+                    scheduleTmdbYearLookup(delayMs = 1500L)
                     if (forceRefresh) {
                         Toast.makeText(this@MainActivity, "EPG aktualizováno a uloženo", Toast.LENGTH_SHORT).show()
                     }
@@ -1684,6 +1735,7 @@ class MainActivity : AppCompatActivity() {
         keepFocusOnBouquetHeader: Boolean = false
     ) {
         if (bouquets.isEmpty()) return
+        tmdbLookupJob?.cancel()
         stopSideAutoScroll()
         currentBouquetIndex = (currentBouquetIndex + delta + bouquets.size) % bouquets.size
         currentChannelIndex = 0
@@ -1856,9 +1908,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.23"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.24"
         } catch (_: Exception) {
-            "2.23"
+            "2.24"
         }
     }
 
@@ -1872,7 +1924,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            34L
+            35L
         }
     }
 
@@ -2032,6 +2084,7 @@ class MainActivity : AppCompatActivity() {
         keepWarningBanner: Boolean = false
     ) {
         if (newIp.isBlank()) return
+        tmdbLookupJob?.cancel()
         streamWatchdogJob?.cancel()
         streamVideoStarted = false
         stopSideAutoScroll()
@@ -2057,6 +2110,7 @@ class MainActivity : AppCompatActivity() {
     private fun showIpAndSettingsDialog() {
         closeSideOverlay()
         cancelOkLongPress()
+        loadExternalTmdbKeyIfPresent()
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2202,6 +2256,62 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, dp(6))
         }
 
+        val tmdbCheck = CheckBox(this).apply {
+            id = View.generateViewId()
+            text = "Dohledávat chybějící rok výroby přes TMDB"
+            isChecked = useTmdbLookup
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
+        val tmdbLabel = TextView(this).apply {
+            text = "TMDB API klíč (v3 nebo v4 token) – zdroj dat: TMDB:"
+            textSize = 14f
+            setPadding(0, dp(4), 0, dp(2))
+        }
+
+        // Default startup IP selector
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedDefaultIp = prefs.getString(KEY_DEFAULT_IP, DEFAULT_IP) ?: DEFAULT_IP
+
+        val rbMarci = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = ".130 Marci"
+            setPadding(0, 0, dp(16), 0)
+        }
+        val rbMarek = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = ".110 Marek"
+        }
+
+        val tmdbInput = EditText(this).apply {
+            id = View.generateViewId()
+            setText(tmdbApiKey)
+            hint = "Vlož klíč z themoviedb.org (nebo soubor tmdb_key.txt)"
+            setSelection(text.length)
+            setSingleLine(true)
+            nextFocusUpId = tmdbCheck.id
+            nextFocusDownId = if (savedDefaultIp == IP_MAREK) rbMarek.id else rbMarci.id
+            setOnKeyListener { v, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.hideSoftInputFromWindow(v.windowToken, 0)
+                            if (savedDefaultIp == IP_MAREK) rbMarek.requestFocus() else rbMarci.requestFocus()
+                            return@setOnKeyListener true
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.hideSoftInputFromWindow(v.windowToken, 0)
+                            tmdbCheck.requestFocus()
+                            return@setOnKeyListener true
+                        }
+                    }
+                }
+                false
+            }
+        }
+
         container.addView(ipLabel)
         container.addView(ipInput)
         container.addView(zapCheck)
@@ -2211,10 +2321,9 @@ class MainActivity : AppCompatActivity() {
         container.addView(autoSwitchRemoteCheck)
         container.addView(tuneOriginalOnBoxSwitchCheck)
         container.addView(autoRestartOscamCheck)
-
-        // Default startup IP selector at the bottom of Menu
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedDefaultIp = prefs.getString(KEY_DEFAULT_IP, DEFAULT_IP) ?: DEFAULT_IP
+        container.addView(tmdbCheck)
+        container.addView(tmdbLabel)
+        container.addView(tmdbInput)
 
         val defIpLabel = TextView(this).apply {
             text = "Výchozí IP při spuštění aplikace:"
@@ -2226,15 +2335,6 @@ class MainActivity : AppCompatActivity() {
 
         val defIpGroup = RadioGroup(this).apply {
             orientation = LinearLayout.HORIZONTAL
-        }
-        val rbMarci = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = ".130 Marci"
-            setPadding(0, 0, dp(16), 0)
-        }
-        val rbMarek = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = ".110 Marek"
         }
         defIpGroup.addView(rbMarci)
         defIpGroup.addView(rbMarek)
@@ -2341,6 +2441,8 @@ class MainActivity : AppCompatActivity() {
                 val newAutoSwitchRemote = autoSwitchRemoteCheck.isChecked
                 val newTuneOriginalOnBoxSwitch = tuneOriginalOnBoxSwitchCheck.isChecked
                 val newAutoRestartOscam = autoRestartOscamCheck.isChecked
+                val newUseTmdbLookup = tmdbCheck.isChecked
+                val newTmdbApiKey = tmdbInput.text.toString().trim()
                 val chosenDefaultIp = if (defIpGroup.checkedRadioButtonId == rbMarek.id) IP_MAREK else IP_MARCI
                 val chosenCacheMs = when (bufGroup.checkedRadioButtonId) {
                     rbBuf150.id -> 150
@@ -2352,6 +2454,7 @@ class MainActivity : AppCompatActivity() {
                 val ipChanged = newIp.isNotEmpty() && newIp != satIp
                 val hwChanged = newHw != useHwDecoder
                 val cacheChanged = chosenCacheMs != streamCacheMs
+                val tmdbChanged = newTmdbApiKey != tmdbApiKey || newUseTmdbLookup != useTmdbLookup
 
                 if (newIp.isNotEmpty()) satIp = newIp
                 useZap = newZap
@@ -2362,6 +2465,8 @@ class MainActivity : AppCompatActivity() {
                 useAutoSwitchOnRemote = newAutoSwitchRemote
                 useTuneOriginalOnBoxSwitch = newTuneOriginalOnBoxSwitch
                 useAutoRestartOscam = newAutoRestartOscam
+                useTmdbLookup = newUseTmdbLookup
+                tmdbApiKey = newTmdbApiKey
 
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_ZAP, useZap)
@@ -2372,8 +2477,20 @@ class MainActivity : AppCompatActivity() {
                     .putBoolean(KEY_AUTO_SWITCH_REMOTE, useAutoSwitchOnRemote)
                     .putBoolean(KEY_TUNE_ORIGINAL_ON_BOX_SWITCH, useTuneOriginalOnBoxSwitch)
                     .putBoolean(KEY_AUTO_RESTART_OSCAM, useAutoRestartOscam)
-                    .putString(KEY_DEFAULT_IP, chosenDefaultIp)
+                    .putBoolean(KEY_USE_TMDB_LOOKUP, useTmdbLookup)
+                    .putString(KEY_TMDB_API_KEY, tmdbApiKey)
                     .apply()
+
+                if (tmdbChanged) {
+                    tmdbInvalidKeyNotified = false
+                    clearExternalTmdbKeyFile()
+                    if (useTmdbLookup && tmdbApiKey.isNotBlank()) {
+                        epgYearMisses.clear()
+                        scheduleSaveEpgYearsCache(800L)
+                    } else {
+                        tmdbLookupJob?.cancel()
+                    }
+                }
 
                 closeSideOverlay()
                 sideRightColumn.visibility = if (useExtendedEpg) View.VISIBLE else View.GONE
@@ -2387,6 +2504,9 @@ class MainActivity : AppCompatActivity() {
                     switchToSatellite(satIp)
                 } else {
                     playCurrentChannel()
+                    if (tmdbChanged && useTmdbLookup && tmdbApiKey.isNotBlank()) {
+                        scheduleTmdbYearLookup(delayMs = 1500L)
+                    }
                 }
             }
             .setNegativeButton("Zrušit", null)
@@ -2730,6 +2850,7 @@ class MainActivity : AppCompatActivity() {
         streamWatchdogJob?.cancel()
         playJob?.cancel()
         remoteMonitorJob?.cancel()
+        tmdbLookupJob?.cancel()
         if (epgYearsDirty) {
             epgYearsSaveJob?.cancel()
             Thread { saveEpgYearsCacheToDisk() }.start()
@@ -2749,6 +2870,7 @@ class MainActivity : AppCompatActivity() {
         stopSideAutoScroll()
         cancelSideInactivityTimer()
         detailScrollJob?.cancel()
+        tmdbLookupJob?.cancel()
         epgYearsSaveJob?.cancel()
         cancelOkLongPress()
         uiHandler.removeCallbacks(hideOsdRunnable)
@@ -2811,6 +2933,81 @@ class MainActivity : AppCompatActivity() {
         return if (useMatchedDesc) incoming.copy(description = matched.description) else incoming
     }
 
+    private fun loadExternalTmdbKeyIfPresent() {
+        val candidates = listOfNotNull(
+            getExternalFilesDir(null)?.let { File(it, TMDB_KEY_EXTERNAL_FILE) },
+            File(filesDir, TMDB_KEY_EXTERNAL_FILE)
+        )
+        for (f in candidates) {
+            if (!f.exists() || !f.isFile) continue
+            try {
+                val fileKey = f.readText(Charsets.UTF_8)
+                    .lineSequence()
+                    .map { it.trim() }
+                    .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                    ?: continue
+                if (fileKey.length >= 16 && fileKey != tmdbApiKey) {
+                    tmdbApiKey = fileKey
+                    tmdbInvalidKeyNotified = false
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                        .putString(KEY_TMDB_API_KEY, tmdbApiKey)
+                        .apply()
+                }
+                break
+            } catch (_: Exception) {
+                // Ignore unreadable external file
+            }
+        }
+    }
+
+    private fun clearExternalTmdbKeyFile() {
+        val candidates = listOfNotNull(
+            getExternalFilesDir(null)?.let { File(it, TMDB_KEY_EXTERNAL_FILE) },
+            File(filesDir, TMDB_KEY_EXTERNAL_FILE)
+        )
+        for (f in candidates) {
+            try {
+                if (f.exists()) f.delete()
+            } catch (_: Exception) {
+                // Non-fatal
+            }
+        }
+    }
+
+    private fun cleanTitleForTmdb(rawTitle: String): String {
+        var s = rawTitle.trim()
+        while (true) {
+            val prev = s
+            s = TRAILING_BROADCAST_SUFFIX_REGEX.replace(s, "").trim()
+            s = TRAILING_EPG_TAG_REGEX.replace(s, "").trim()
+            if (s == prev) break
+        }
+        return WHITESPACE_REGEX.replace(s, " ").trim()
+    }
+
+    private fun stripTrailingRomanSeason(cleanedTitle: String): String? {
+        val match = TRAILING_ROMAN_SEASON_REGEX.find(cleanedTitle) ?: return null
+        val base = cleanedTitle.substring(0, match.range.first).trimEnd(' ', '-', '–', '—', ':', '.')
+        return if (base.length >= 3) base else null
+    }
+
+    private fun foldForCompare(text: String): String {
+        val nfd = Normalizer.normalize(text.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+        val noMarks = COMBINING_MARKS_REGEX.replace(nfd, "")
+        val alnum = NON_ALNUM_REGEX.replace(noMarks, " ")
+        return WHITESPACE_REGEX.replace(alnum, " ").trim()
+    }
+
+    private fun shouldSkipTmdbLookup(cleanedTitle: String): Boolean {
+        if (cleanedTitle.length < 2) return true
+        val folded = foldForCompare(cleanedTitle)
+        if (folded.length < 2) return true
+        if (folded.all { it.isDigit() || it == ' ' }) return true
+        if (folded in TMDB_SKIP_EXACT) return true
+        if (TMDB_SKIP_PREFIXES.any { folded.startsWith(it) }) return true
+        return false
+    }
+
     private fun pruneExpiredEpgYearsInMemory(): Boolean {
         val nowSec = System.currentTimeMillis() / 1000L
         var removed = false
@@ -2825,6 +3022,13 @@ class MainActivity : AppCompatActivity() {
         while (titleIter.hasNext()) {
             if (titleIter.next().value.endSec <= nowSec) {
                 titleIter.remove()
+                removed = true
+            }
+        }
+        val missIter = epgYearMisses.entries.iterator()
+        while (missIter.hasNext()) {
+            if (missIter.next().value <= nowSec) {
+                missIter.remove()
                 removed = true
             }
         }
@@ -2870,6 +3074,19 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+            val missesObj = root.optJSONObject("misses")
+            if (missesObj != null) {
+                val keys = missesObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val endSec = missesObj.optLong(key, 0L)
+                    if (endSec > nowSec) {
+                        epgYearMisses[key] = endSec
+                    } else {
+                        hadExpired = true
+                    }
+                }
+            }
             if (hadExpired) {
                 scheduleSaveEpgYearsCache(1500L)
             }
@@ -2897,8 +3114,13 @@ class MainActivity : AppCompatActivity() {
                     obj.put("e", entry.endSec)
                     titlesObj.put(key, obj)
                 }
+                val missesObj = JSONObject()
+                for ((key, endSec) in epgYearMisses) {
+                    missesObj.put(key, endSec)
+                }
                 root.put("slots", slotsObj)
                 root.put("titles", titlesObj)
+                root.put("misses", missesObj)
 
                 val target = File(filesDir, EPG_YEARS_CACHE_FILE)
                 val tmp = File(filesDir, "$EPG_YEARS_CACHE_FILE.tmp")
@@ -2944,6 +3166,19 @@ class MainActivity : AppCompatActivity() {
             if (prevTitle == null || prevTitle.year != yearLabel || mergedEnd > prevTitle.endSec) {
                 epgYearByTitle[normTitle] = CachedYearEntry(yearLabel, mergedEnd)
                 changed = true
+            }
+        }
+
+        val cleanNorm = normalizeYearTitle(cleanTitleForTmdb(ev.title))
+        if (cleanNorm.length >= 3) {
+            epgYearMisses.remove(cleanNorm)
+            if (cleanNorm != normTitle) {
+                val prevClean = epgYearByTitle[cleanNorm]
+                val mergedCleanEnd = maxOf(ev.endSec, prevClean?.endSec ?: 0L)
+                if (prevClean == null || prevClean.year != yearLabel || mergedCleanEnd > prevClean.endSec) {
+                    epgYearByTitle[cleanNorm] = CachedYearEntry(yearLabel, mergedCleanEnd)
+                    changed = true
+                }
             }
         }
         return changed
@@ -3000,7 +3235,233 @@ class MainActivity : AppCompatActivity() {
                 return byTitle.year
             }
         }
+        val cleanNorm = normalizeYearTitle(cleanTitleForTmdb(ev.title))
+        if (cleanNorm.length >= 3 && cleanNorm != normTitle) {
+            val byClean = epgYearByTitle[cleanNorm]
+            if (byClean != null && byClean.endSec > nowSec) {
+                return byClean.year
+            }
+        }
         return null
+    }
+
+    private fun queryTmdbSingleQuery(queryText: String, apiKey: String): TmdbLookupResult {
+        val encoded = URLEncoder.encode(queryText, "UTF-8")
+        val isBearer = apiKey.startsWith("eyJ") || apiKey.length > 45
+        val urlStr = if (isBearer) {
+            "$TMDB_SEARCH_MULTI_URL?language=cs-CZ&include_adult=false&query=$encoded"
+        } else {
+            val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+            "$TMDB_SEARCH_MULTI_URL?api_key=$encodedKey&language=cs-CZ&include_adult=false&query=$encoded"
+        }
+
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 5000
+            readTimeout = 6000
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("User-Agent", "SatStreamTV")
+            if (isBearer) {
+                setRequestProperty("Authorization", "Bearer $apiKey")
+            }
+        }
+
+        return try {
+            val code = conn.responseCode
+            if (code == 401 || code == 403) {
+                return TmdbLookupResult(TmdbStatus.INVALID_KEY)
+            }
+            if (code == 429 || code >= 500) {
+                return TmdbLookupResult(TmdbStatus.NETWORK_ERROR)
+            }
+            if (code !in 200..299) {
+                return TmdbLookupResult(TmdbStatus.NOT_FOUND)
+            }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val results = JSONObject(body).optJSONArray("results")
+                ?: return TmdbLookupResult(TmdbStatus.NOT_FOUND)
+
+            val maxYear = maxOf(2027, Calendar.getInstance().get(Calendar.YEAR) + 1)
+            val foldedQuery = foldForCompare(queryText)
+            val queryTokens = foldedQuery.split(" ").filter { it.length >= 3 }.toSet()
+
+            var bestTier = 0
+            var bestPop = -1.0
+            var bestYear: Int? = null
+
+            val limit = minOf(results.length(), 10)
+            for (i in 0 until limit) {
+                val item = results.optJSONObject(i) ?: continue
+                val mediaType = item.optString("media_type", "")
+                if (mediaType != "movie" && mediaType != "tv") continue
+
+                val dateStr = if (mediaType == "movie") {
+                    item.optString("release_date", "")
+                } else {
+                    item.optString("first_air_date", "")
+                }
+                if (dateStr.length < 4) continue
+                val year = dateStr.substring(0, 4).toIntOrNull() ?: continue
+                if (year !in 1900..maxYear) continue
+
+                val title1 = if (mediaType == "movie") item.optString("title", "") else item.optString("name", "")
+                val title2 = if (mediaType == "movie") item.optString("original_title", "") else item.optString("original_name", "")
+                val f1 = foldForCompare(title1)
+                val f2 = foldForCompare(title2)
+                val pop = item.optDouble("popularity", 0.0)
+
+                val tier = when {
+                    f1 == foldedQuery || f2 == foldedQuery -> 3
+                    (f1.isNotEmpty() && (f1.startsWith("$foldedQuery ") || foldedQuery.startsWith("$f1 "))) ||
+                        (f2.isNotEmpty() && (f2.startsWith("$foldedQuery ") || foldedQuery.startsWith("$f2 "))) -> 2
+                    queryTokens.isNotEmpty() && (
+                        queryTokens.any { tok -> f1.contains(tok) || f2.contains(tok) }
+                        ) -> 1
+                    foldedQuery.length <= 3 && (f1.contains(foldedQuery) || f2.contains(foldedQuery)) -> 1
+                    else -> 0
+                }
+
+                if (tier > bestTier || (tier == bestTier && tier > 0 && pop > bestPop)) {
+                    bestTier = tier
+                    bestPop = pop
+                    bestYear = year
+                }
+            }
+
+            if (bestYear != null) {
+                TmdbLookupResult(TmdbStatus.FOUND, "($bestYear)")
+            } else {
+                TmdbLookupResult(TmdbStatus.NOT_FOUND)
+            }
+        } catch (_: Exception) {
+            TmdbLookupResult(TmdbStatus.NETWORK_ERROR)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun queryTmdbProductionYear(cleanedTitle: String, apiKey: String): TmdbLookupResult {
+        val primary = queryTmdbSingleQuery(cleanedTitle, apiKey)
+        if (primary.status != TmdbStatus.NOT_FOUND) return primary
+        val fallbackTitle = stripTrailingRomanSeason(cleanedTitle) ?: return primary
+        return queryTmdbSingleQuery(fallbackTitle, apiKey)
+    }
+
+    private fun scheduleTmdbYearLookup(delayMs: Long = 2500L) {
+        if (!useTmdbLookup || tmdbApiKey.isBlank()) return
+        val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
+        val targetBouquetSref = bouquet.sref
+        val apiKeySnapshot = tmdbApiKey
+
+        tmdbLookupJob?.cancel()
+        tmdbLookupJob = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            if (!isActive || !useTmdbLookup || tmdbApiKey != apiKeySnapshot) return@launch
+            if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) return@launch
+
+            val nowSec = System.currentTimeMillis() / 1000L
+            // Build prioritized unique lookup list: currently running shows first, then immediate next show
+            val pendingByCleanNorm = LinkedHashMap<String, PendingTmdbShow>()
+
+            fun enqueueEvent(sref: String, ev: EpgEvent) {
+                if (ev.endSec <= nowSec) return
+                if (resolveProductionYear(sref, ev) != null) return
+                val cleaned = cleanTitleForTmdb(ev.title)
+                if (shouldSkipTmdbLookup(cleaned)) return
+                val cleanNorm = normalizeYearTitle(cleaned)
+                if (cleanNorm.length < 2) return
+                val missUntil = epgYearMisses[cleanNorm]
+                if (missUntil != null && missUntil > nowSec) return
+
+                val existing = pendingByCleanNorm[cleanNorm]
+                if (existing != null) {
+                    existing.events.add(Pair(sref, ev))
+                    if (ev.endSec > existing.maxEndSec) existing.maxEndSec = ev.endSec
+                } else {
+                    pendingByCleanNorm[cleanNorm] = PendingTmdbShow(
+                        cleanTitle = cleaned,
+                        cleanNorm = cleanNorm,
+                        events = mutableListOf(Pair(sref, ev)),
+                        maxEndSec = ev.endSec
+                    )
+                }
+            }
+
+            // Priority 1: currently running shows in active bouquet
+            for (ch in bouquet.channels) {
+                val nowEv = epgMap[ch.sref]?.now ?: continue
+                enqueueEvent(ch.sref, nowEv)
+            }
+            val nowBatchSize = pendingByCleanNorm.size
+
+            // Priority 2: immediate next show on each channel for smooth transition
+            for (ch in bouquet.channels) {
+                val nextEv = epgMap[ch.sref]?.nextList?.firstOrNull() ?: continue
+                enqueueEvent(ch.sref, nextEv)
+            }
+
+            if (pendingByCleanNorm.isEmpty()) return@launch
+
+            val queue = pendingByCleanNorm.values.take(TMDB_MAX_LOOKUPS_PER_PASS)
+            var foundSinceUiRefresh = 0
+            var anyCacheMutation = false
+
+            for ((idx, item) in queue.withIndex()) {
+                if (!isActive || !useTmdbLookup || tmdbApiKey != apiKeySnapshot) break
+                if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) break
+
+                val result = withContext(Dispatchers.IO) {
+                    queryTmdbProductionYear(item.cleanTitle, apiKeySnapshot)
+                }
+
+                when (result.status) {
+                    TmdbStatus.FOUND -> {
+                        val yearLabel = result.year
+                        if (!yearLabel.isNullOrBlank()) {
+                            for ((sref, ev) in item.events) {
+                                if (recordProductionYear(sref, ev, yearLabel)) {
+                                    anyCacheMutation = true
+                                }
+                            }
+                            foundSinceUiRefresh++
+                            if (foundSinceUiRefresh >= 3 || idx + 1 == nowBatchSize) {
+                                adapter.updateEpgOnly(epgMap)
+                                foundSinceUiRefresh = 0
+                            }
+                        }
+                    }
+                    TmdbStatus.NOT_FOUND -> {
+                        epgYearMisses[item.cleanNorm] = item.maxEndSec
+                        anyCacheMutation = true
+                    }
+                    TmdbStatus.INVALID_KEY -> {
+                        if (!tmdbInvalidKeyNotified) {
+                            tmdbInvalidKeyNotified = true
+                            Toast.makeText(
+                                this@MainActivity,
+                                "TMDB: neplatný API klíč (zkontroluj v Menu)",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        break
+                    }
+                    TmdbStatus.NETWORK_ERROR -> {
+                        delay(1200L)
+                    }
+                }
+
+                if (idx + 1 < queue.size) {
+                    delay(220L)
+                }
+            }
+
+            if (foundSinceUiRefresh > 0) {
+                adapter.updateEpgOnly(epgMap)
+            }
+            if (anyCacheMutation) {
+                scheduleSaveEpgYearsCache(600L)
+            }
+        }
     }
 
     // Side Channel List Adapter
