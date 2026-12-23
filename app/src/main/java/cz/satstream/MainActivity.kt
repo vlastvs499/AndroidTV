@@ -58,6 +58,8 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
@@ -88,6 +90,8 @@ class MainActivity : AppCompatActivity() {
         private val EXACT_YEAR_REGEX = Regex("^(19\\d{2}|20\\d{2})$")
         private val YEAR_TOKEN_REGEX = Regex("(?<![0-9])(19\\d{2}|20\\d{2})(?![0-9])")
         private val YEAR_RANGE_REGEX = Regex("(?<![0-9])(?:19\\d{2}|20\\d{2})\\s*[-–—]\\s*(?:19\\d{2}|20\\d{2})(?![0-9])")
+        private const val EPG_YEARS_CACHE_FILE = "epg_years.json"
+        private val WHITESPACE_REGEX = Regex("\\s+")
         private const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/vlastvs499/AndroidTV/releases/latest"
     }
 
@@ -103,6 +107,18 @@ class MainActivity : AppCompatActivity() {
     private var sideEpgJob: Job? = null
     private var detailScrollJob: Job? = null
     private var remoteMonitorJob: Job? = null
+    private var epgYearsSaveJob: Job? = null
+
+    private data class CachedYearEntry(
+        val year: String,
+        val endSec: Long
+    )
+
+    private val epgYearsLock = Any()
+    private val epgYearBySlot = ConcurrentHashMap<String, CachedYearEntry>()
+    private val epgYearByTitle = ConcurrentHashMap<String, CachedYearEntry>()
+    @Volatile
+    private var epgYearsDirty: Boolean = false
 
     private lateinit var libVLC: LibVLC
     private lateinit var mediaPlayer: MediaPlayer
@@ -279,6 +295,7 @@ class MainActivity : AppCompatActivity() {
         useTuneOriginalOnBoxSwitch = prefs.getBoolean(KEY_TUNE_ORIGINAL_ON_BOX_SWITCH, false)
         useAutoRestartOscam = prefs.getBoolean(KEY_AUTO_RESTART_OSCAM, true)
 
+        loadEpgYearsCacheFromDisk()
         buildUi()
         initVlc()
         loadData()
@@ -957,6 +974,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         epgMap = updated
+        if (pruneExpiredEpgYearsInMemory()) {
+            scheduleSaveEpgYearsCache()
+        }
     }
 
     private fun updateSideEpgBox(index: Int) {
@@ -986,6 +1006,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (detail.now != null || detail.nextList.isNotEmpty()) {
                         epgMap[channel.sref] = detail
+                        harvestYearsFromChannelEpg(channel.sref, detail)
                         adapter.updateEpgOnly(epgMap)
                         epgChannelAdapter.updateEpgOnly(epgMap)
                         if (focusedSideIndex == index && sideOverlayContainer.visibility == View.VISIBLE) {
@@ -1134,6 +1155,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (detail.now != null || detail.nextList.isNotEmpty()) {
                         epgMap[channel.sref] = detail
+                        harvestYearsFromChannelEpg(channel.sref, detail)
                         if (focusedEpgIndex == index && epgOverlay.visibility == View.VISIBLE) {
                             renderEpgDetailList(detail)
                         }
@@ -1412,6 +1434,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) return@launch
                 if (cached.data.isNotEmpty()) {
+                    harvestYearsFromEpgMap(cached.data)
                     if (epgMap.isEmpty()) {
                         epgMap = cached.data.toMutableMap()
                         applyEpgToUi()
@@ -1436,11 +1459,20 @@ class MainActivity : AppCompatActivity() {
                         for ((sref, qEpg) in quickData) {
                             val existing = epgMap[sref]
                             if (existing != null && existing.nextList.size > 2) {
-                                epgMap[sref] = existing.copy(now = qEpg.now ?: existing.now)
+                                val mergedNow = mergeEventPreservingDescription(qEpg.now, existing)
+                                epgMap[sref] = existing.copy(now = mergedNow ?: existing.now)
+                            } else if (existing != null) {
+                                val mergedNow = mergeEventPreservingDescription(qEpg.now, existing)
+                                val mergedNext = qEpg.nextList.map { ev -> mergeEventPreservingDescription(ev, existing) ?: ev }
+                                epgMap[sref] = qEpg.copy(
+                                    now = mergedNow ?: existing.now,
+                                    nextList = mergedNext.ifEmpty { existing.nextList }
+                                )
                             } else {
                                 epgMap[sref] = qEpg
                             }
                         }
+                        harvestYearsFromEpgMap(epgMap)
                         applyEpgToUi()
                     }
                 } catch (_: Exception) {
@@ -1468,6 +1500,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (bouquets.getOrNull(currentBouquetIndex)?.sref == targetBouquetSref && fresh.isNotEmpty()) {
                     epgMap = fresh.toMutableMap()
+                    harvestYearsFromEpgMap(fresh)
                     applyEpgToUi()
                     if (forceRefresh) {
                         Toast.makeText(this@MainActivity, "EPG aktualizováno a uloženo", Toast.LENGTH_SHORT).show()
@@ -1490,6 +1523,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (detailEpg.now != null || detailEpg.nextList.isNotEmpty()) {
                     epgMap[channelRef] = detailEpg
+                    harvestYearsFromChannelEpg(channelRef, detailEpg)
                     adapter.updateEpgOnly(epgMap)
                     epgChannelAdapter.updateEpgOnly(epgMap)
                     updateOsdText()
@@ -1822,9 +1856,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.22"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.23"
         } catch (_: Exception) {
-            "2.22"
+            "2.23"
         }
     }
 
@@ -1838,7 +1872,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            33L
+            34L
         }
     }
 
@@ -2696,6 +2730,10 @@ class MainActivity : AppCompatActivity() {
         streamWatchdogJob?.cancel()
         playJob?.cancel()
         remoteMonitorJob?.cancel()
+        if (epgYearsDirty) {
+            epgYearsSaveJob?.cancel()
+            Thread { saveEpgYearsCacheToDisk() }.start()
+        }
         mediaPlayer.stop()
     }
 
@@ -2711,6 +2749,7 @@ class MainActivity : AppCompatActivity() {
         stopSideAutoScroll()
         cancelSideInactivityTimer()
         detailScrollJob?.cancel()
+        epgYearsSaveJob?.cancel()
         cancelOkLongPress()
         uiHandler.removeCallbacks(hideOsdRunnable)
         uiHandler.removeCallbacks(hideWarningRunnable)
@@ -2741,6 +2780,225 @@ class MainActivity : AppCompatActivity() {
             val match = YEAR_TOKEN_REGEX.find(inner) ?: continue
             val year = match.groupValues[1].toIntOrNull() ?: continue
             if (year in 1900..maxYear) return "($year)"
+        }
+        return null
+    }
+
+    private fun normalizeYearTitle(title: String): String {
+        return WHITESPACE_REGEX.replace(title.trim().lowercase(Locale.ROOT), " ")
+    }
+
+    private fun yearSlotKey(sref: String, beginSec: Long): String = "$sref|$beginSec"
+
+    private fun mergeEventPreservingDescription(incoming: EpgEvent?, existing: ChannelEpg?): EpgEvent? {
+        if (incoming == null) return null
+        if (existing == null) return incoming
+        val candidates = mutableListOf<EpgEvent>()
+        if (existing.now != null) candidates.add(existing.now)
+        candidates.addAll(existing.nextList)
+
+        val matched = candidates.firstOrNull { cand ->
+            cand.beginSec == incoming.beginSec ||
+                (cand.title.equals(incoming.title, ignoreCase = true) && abs(cand.beginSec - incoming.beginSec) <= 900L)
+        } ?: return incoming
+
+        if (matched.description.isBlank()) return incoming
+        val incomingHasYear = extractProductionYear(incoming.description) != null
+        val matchedHasYear = extractProductionYear(matched.description) != null
+        val useMatchedDesc = incoming.description.isBlank() ||
+            (!incomingHasYear && matchedHasYear) ||
+            matched.description.length > incoming.description.length
+        return if (useMatchedDesc) incoming.copy(description = matched.description) else incoming
+    }
+
+    private fun pruneExpiredEpgYearsInMemory(): Boolean {
+        val nowSec = System.currentTimeMillis() / 1000L
+        var removed = false
+        val slotIter = epgYearBySlot.entries.iterator()
+        while (slotIter.hasNext()) {
+            if (slotIter.next().value.endSec <= nowSec) {
+                slotIter.remove()
+                removed = true
+            }
+        }
+        val titleIter = epgYearByTitle.entries.iterator()
+        while (titleIter.hasNext()) {
+            if (titleIter.next().value.endSec <= nowSec) {
+                titleIter.remove()
+                removed = true
+            }
+        }
+        return removed
+    }
+
+    private fun loadEpgYearsCacheFromDisk() {
+        val file = File(filesDir, EPG_YEARS_CACHE_FILE)
+        if (!file.exists()) return
+        val nowSec = System.currentTimeMillis() / 1000L
+        var hadExpired = false
+        try {
+            val text = synchronized(epgYearsLock) { file.readText(Charsets.UTF_8) }
+            if (text.isBlank()) return
+            val root = JSONObject(text)
+            val slotsObj = root.optJSONObject("slots")
+            if (slotsObj != null) {
+                val keys = slotsObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val item = slotsObj.optJSONObject(key) ?: continue
+                    val year = item.optString("y", "")
+                    val endSec = item.optLong("e", 0L)
+                    if (year.isNotBlank() && endSec > nowSec) {
+                        epgYearBySlot[key] = CachedYearEntry(year, endSec)
+                    } else {
+                        hadExpired = true
+                    }
+                }
+            }
+            val titlesObj = root.optJSONObject("titles")
+            if (titlesObj != null) {
+                val keys = titlesObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val item = titlesObj.optJSONObject(key) ?: continue
+                    val year = item.optString("y", "")
+                    val endSec = item.optLong("e", 0L)
+                    if (year.isNotBlank() && endSec > nowSec) {
+                        epgYearByTitle[key] = CachedYearEntry(year, endSec)
+                    } else {
+                        hadExpired = true
+                    }
+                }
+            }
+            if (hadExpired) {
+                scheduleSaveEpgYearsCache(1500L)
+            }
+        } catch (_: Exception) {
+            // Ignore corrupted cache; it will be rebuilt from EPG
+        }
+    }
+
+    private fun saveEpgYearsCacheToDisk() {
+        try {
+            synchronized(epgYearsLock) {
+                pruneExpiredEpgYearsInMemory()
+                val root = JSONObject()
+                val slotsObj = JSONObject()
+                for ((key, entry) in epgYearBySlot) {
+                    val obj = JSONObject()
+                    obj.put("y", entry.year)
+                    obj.put("e", entry.endSec)
+                    slotsObj.put(key, obj)
+                }
+                val titlesObj = JSONObject()
+                for ((key, entry) in epgYearByTitle) {
+                    val obj = JSONObject()
+                    obj.put("y", entry.year)
+                    obj.put("e", entry.endSec)
+                    titlesObj.put(key, obj)
+                }
+                root.put("slots", slotsObj)
+                root.put("titles", titlesObj)
+
+                val target = File(filesDir, EPG_YEARS_CACHE_FILE)
+                val tmp = File(filesDir, "$EPG_YEARS_CACHE_FILE.tmp")
+                tmp.writeText(root.toString(), Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(root.toString(), Charsets.UTF_8)
+                    tmp.delete()
+                }
+                epgYearsDirty = false
+            }
+        } catch (_: Exception) {
+            // Non-fatal
+        }
+    }
+
+    private fun scheduleSaveEpgYearsCache(delayMs: Long = 500L) {
+        epgYearsDirty = true
+        epgYearsSaveJob?.cancel()
+        epgYearsSaveJob = scope.launch {
+            delay(delayMs)
+            withContext(Dispatchers.IO) {
+                saveEpgYearsCacheToDisk()
+            }
+        }
+    }
+
+    private fun recordProductionYear(sref: String, ev: EpgEvent, yearLabel: String): Boolean {
+        val nowSec = System.currentTimeMillis() / 1000L
+        if (ev.endSec <= nowSec) return false
+        var changed = false
+
+        val slotKey = yearSlotKey(sref, ev.beginSec)
+        val prevSlot = epgYearBySlot[slotKey]
+        if (prevSlot == null || prevSlot.year != yearLabel || ev.endSec > prevSlot.endSec) {
+            epgYearBySlot[slotKey] = CachedYearEntry(yearLabel, maxOf(ev.endSec, prevSlot?.endSec ?: 0L))
+            changed = true
+        }
+
+        val normTitle = normalizeYearTitle(ev.title)
+        if (normTitle.length >= 3) {
+            val prevTitle = epgYearByTitle[normTitle]
+            val mergedEnd = maxOf(ev.endSec, prevTitle?.endSec ?: 0L)
+            if (prevTitle == null || prevTitle.year != yearLabel || mergedEnd > prevTitle.endSec) {
+                epgYearByTitle[normTitle] = CachedYearEntry(yearLabel, mergedEnd)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    private fun harvestYearsFromChannelEpg(sref: String, chEpg: ChannelEpg, persist: Boolean = true): Boolean {
+        val nowSec = System.currentTimeMillis() / 1000L
+        var changed = false
+        val allEvents = mutableListOf<EpgEvent>()
+        if (chEpg.now != null) allEvents.add(chEpg.now)
+        allEvents.addAll(chEpg.nextList)
+        for (ev in allEvents) {
+            if (ev.endSec <= nowSec) continue
+            val year = extractProductionYear(ev.description) ?: continue
+            if (recordProductionYear(sref, ev, year)) {
+                changed = true
+            }
+        }
+        if (changed && persist) {
+            scheduleSaveEpgYearsCache()
+        }
+        return changed
+    }
+
+    private fun harvestYearsFromEpgMap(map: Map<String, ChannelEpg>) {
+        var changed = false
+        for ((sref, chEpg) in map) {
+            if (harvestYearsFromChannelEpg(sref, chEpg, persist = false)) {
+                changed = true
+            }
+        }
+        if (changed) {
+            scheduleSaveEpgYearsCache()
+        }
+    }
+
+    private fun resolveProductionYear(sref: String, ev: EpgEvent): String? {
+        val extracted = extractProductionYear(ev.description)
+        if (extracted != null) {
+            if (recordProductionYear(sref, ev, extracted)) {
+                scheduleSaveEpgYearsCache()
+            }
+            return extracted
+        }
+        val nowSec = System.currentTimeMillis() / 1000L
+        val bySlot = epgYearBySlot[yearSlotKey(sref, ev.beginSec)]
+        if (bySlot != null && bySlot.endSec > nowSec) {
+            return bySlot.year
+        }
+        val normTitle = normalizeYearTitle(ev.title)
+        if (normTitle.length >= 3) {
+            val byTitle = epgYearByTitle[normTitle]
+            if (byTitle != null && byTitle.endSec > nowSec) {
+                return byTitle.year
+            }
         }
         return null
     }
@@ -2918,7 +3176,7 @@ class MainActivity : AppCompatActivity() {
                 holder.endTimeText.text = "${timeFmt.format(Date(nowEv.beginSec * 1000L))} - ${timeFmt.format(Date(nowEv.endSec * 1000L))}"
                 holder.endTimeText.visibility = View.VISIBLE
                 holder.epgText.text = nowEv.title
-                val yearLabel = extractProductionYear(nowEv.description)
+                val yearLabel = resolveProductionYear(ch.sref, nowEv)
                 if (yearLabel != null) {
                     holder.yearText.text = yearLabel
                     holder.yearText.visibility = View.VISIBLE
