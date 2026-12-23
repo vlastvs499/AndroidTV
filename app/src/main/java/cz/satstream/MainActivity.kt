@@ -96,7 +96,9 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_USE_TMDB_LOOKUP = "use_tmdb_lookup"
         private const val TMDB_KEY_EXTERNAL_FILE = "tmdb_key.txt"
         private const val TMDB_SEARCH_MULTI_URL = "https://api.themoviedb.org/3/search/multi"
-        private const val TMDB_MAX_LOOKUPS_PER_PASS = 60
+        private const val TMDB_IDLE_DELAY_MS = 10L * 60L * 1000L
+        private const val TMDB_MAX_SESSION_MS = 3L * 60L * 1000L
+        private const val TMDB_MAX_LOOKUPS_PER_PASS = 150
         private const val EPG_YEARS_CACHE_FILE = "epg_years.json"
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val COMBINING_MARKS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
@@ -1561,7 +1563,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         harvestYearsFromEpgMap(epgMap)
                         applyEpgToUi()
-                        scheduleTmdbYearLookup(delayMs = 2000L)
+                        scheduleTmdbYearLookup(delayMs = TMDB_IDLE_DELAY_MS)
                     }
                 } catch (_: Exception) {
                     // Non-fatal; Phase 2 or single-channel fetch will retry
@@ -1569,7 +1571,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (cacheIsFresh && !forceRefresh) {
-                scheduleTmdbYearLookup(delayMs = 2500L)
+                scheduleTmdbYearLookup(delayMs = TMDB_IDLE_DELAY_MS)
                 return@launch
             }
 
@@ -1591,7 +1593,7 @@ class MainActivity : AppCompatActivity() {
                     epgMap = fresh.toMutableMap()
                     harvestYearsFromEpgMap(fresh)
                     applyEpgToUi()
-                    scheduleTmdbYearLookup(delayMs = 1500L)
+                    scheduleTmdbYearLookup(delayMs = TMDB_IDLE_DELAY_MS)
                     if (forceRefresh) {
                         Toast.makeText(this@MainActivity, "EPG aktualizováno a uloženo", Toast.LENGTH_SHORT).show()
                     }
@@ -1667,7 +1669,7 @@ class MainActivity : AppCompatActivity() {
         channelEpgJob?.cancel()
         sideEpgJob?.cancel()
         focusedEpgJob?.cancel()
-        tmdbLookupJob?.cancel()
+        resetTmdbIdleTimer()
         streamWatchdogJob?.cancel()
         playJob?.cancel()
 
@@ -1785,6 +1787,7 @@ class MainActivity : AppCompatActivity() {
         adapter.setActiveIndex(currentChannelIndex)
         epgChannelAdapter.setActiveIndex(currentChannelIndex)
         showOsd()
+        resetTmdbIdleTimer()
         uiHandler.removeCallbacks(channelSwitchDebounceRunnable)
         uiHandler.removeCallbacks(sideEpgUpdateDebounceRunnable)
         uiHandler.postDelayed(channelSwitchDebounceRunnable, 350L)
@@ -1826,6 +1829,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openChannelList() {
+        resetTmdbIdleTimer()
         if (bouquets.isEmpty()) {
             loadData()
             return
@@ -1857,6 +1861,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun moveSideSelection(delta: Int) {
+        resetTmdbIdleTimer()
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         if (bouquet.channels.isEmpty()) return
 
@@ -1980,9 +1985,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.27"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.28"
         } catch (_: Exception) {
-            "2.27"
+            "2.28"
         }
     }
 
@@ -1996,7 +2001,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            38L
+            39L
         }
     }
 
@@ -2577,7 +2582,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     playCurrentChannel()
                     if (tmdbChanged && useTmdbLookup && tmdbApiKey.isNotBlank()) {
-                        scheduleTmdbYearLookup(delayMs = 1500L)
+                        scheduleTmdbYearLookup(delayMs = TMDB_IDLE_DELAY_MS)
                     }
                 }
             }
@@ -3423,7 +3428,14 @@ class MainActivity : AppCompatActivity() {
         return queryTmdbSingleQuery(fallbackTitle, apiKey)
     }
 
-    private fun scheduleTmdbYearLookup(delayMs: Long = 2500L) {
+    private fun resetTmdbIdleTimer() {
+        tmdbLookupJob?.cancel()
+        if (useTmdbLookup && tmdbApiKey.isNotBlank() && bouquets.isNotEmpty()) {
+            scheduleTmdbYearLookup(delayMs = TMDB_IDLE_DELAY_MS)
+        }
+    }
+
+    private fun scheduleTmdbYearLookup(delayMs: Long = TMDB_IDLE_DELAY_MS) {
         if (!useTmdbLookup || tmdbApiKey.isBlank()) return
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         val targetBouquetSref = bouquet.sref
@@ -3434,9 +3446,12 @@ class MainActivity : AppCompatActivity() {
             if (delayMs > 0L) delay(delayMs)
             if (!isActive || !useTmdbLookup || tmdbApiKey != apiKeySnapshot) return@launch
             if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) return@launch
+            if (sideOverlayContainer.visibility == View.VISIBLE) return@launch
 
             val nowSec = System.currentTimeMillis() / 1000L
-            // Build prioritized unique lookup list: currently running shows first, then immediate next show
+            val sessionDeadlineMs = System.currentTimeMillis() + TMDB_MAX_SESSION_MS
+
+            // Build prioritized unique lookup list: currently running shows first, then immediate next shows
             val pendingByCleanNorm = LinkedHashMap<String, PendingTmdbShow>()
 
             fun enqueueEvent(sref: String, ev: EpgEvent) {
@@ -3468,74 +3483,75 @@ class MainActivity : AppCompatActivity() {
                 val nowEv = epgMap[ch.sref]?.now ?: continue
                 enqueueEvent(ch.sref, nowEv)
             }
-            val nowBatchSize = pendingByCleanNorm.size
 
-            // Priority 2: immediate next show on each channel for smooth transition
+            // Priority 2: next 2 upcoming shows on each channel
             for (ch in bouquet.channels) {
-                val nextEv = epgMap[ch.sref]?.nextList?.firstOrNull() ?: continue
-                enqueueEvent(ch.sref, nextEv)
+                for (nextEv in epgMap[ch.sref]?.nextList.orEmpty().take(2)) {
+                    enqueueEvent(ch.sref, nextEv)
+                }
             }
 
             if (pendingByCleanNorm.isEmpty()) return@launch
 
             val queue = pendingByCleanNorm.values.take(TMDB_MAX_LOOKUPS_PER_PASS)
-            var foundSinceUiRefresh = 0
+            var anyFound = false
             var anyCacheMutation = false
 
-            for ((idx, item) in queue.withIndex()) {
-                if (!isActive || !useTmdbLookup || tmdbApiKey != apiKeySnapshot) break
-                if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) break
+            try {
+                for ((idx, item) in queue.withIndex()) {
+                    if (!isActive || !useTmdbLookup || tmdbApiKey != apiKeySnapshot) break
+                    if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) break
+                    if (sideOverlayContainer.visibility == View.VISIBLE) break
+                    if (System.currentTimeMillis() >= sessionDeadlineMs) break
 
-                val result = withContext(Dispatchers.IO) {
-                    queryTmdbProductionYear(item.cleanTitle, apiKeySnapshot)
-                }
+                    val result = withContext(Dispatchers.IO) {
+                        queryTmdbProductionYear(item.cleanTitle, apiKeySnapshot)
+                    }
 
-                when (result.status) {
-                    TmdbStatus.FOUND -> {
-                        val yearLabel = result.year
-                        if (!yearLabel.isNullOrBlank()) {
-                            for ((sref, ev) in item.events) {
-                                if (recordProductionYear(sref, ev, yearLabel)) {
-                                    anyCacheMutation = true
+                    when (result.status) {
+                        TmdbStatus.FOUND -> {
+                            val yearLabel = result.year
+                            if (!yearLabel.isNullOrBlank()) {
+                                for ((sref, ev) in item.events) {
+                                    if (recordProductionYear(sref, ev, yearLabel)) {
+                                        anyCacheMutation = true
+                                    }
                                 }
-                            }
-                            foundSinceUiRefresh++
-                            if (foundSinceUiRefresh >= 3 || idx + 1 == nowBatchSize) {
-                                adapter.updateEpgOnly(epgMap)
-                                foundSinceUiRefresh = 0
+                                anyFound = true
                             }
                         }
-                    }
-                    TmdbStatus.NOT_FOUND -> {
-                        epgYearMisses[item.cleanNorm] = item.maxEndSec
-                        anyCacheMutation = true
-                    }
-                    TmdbStatus.INVALID_KEY -> {
-                        if (!tmdbInvalidKeyNotified) {
-                            tmdbInvalidKeyNotified = true
-                            Toast.makeText(
-                                this@MainActivity,
-                                "TMDB: neplatný API klíč (zkontroluj v Menu)",
-                                Toast.LENGTH_LONG
-                            ).show()
+                        TmdbStatus.NOT_FOUND -> {
+                            epgYearMisses[item.cleanNorm] = item.maxEndSec
+                            anyCacheMutation = true
                         }
-                        break
+                        TmdbStatus.INVALID_KEY -> {
+                            if (!tmdbInvalidKeyNotified) {
+                                tmdbInvalidKeyNotified = true
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "TMDB: neplatný API klíč (zkontroluj v Menu)",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                            break
+                        }
+                        TmdbStatus.NETWORK_ERROR -> {
+                            delay(1200L)
+                        }
                     }
-                    TmdbStatus.NETWORK_ERROR -> {
-                        delay(1200L)
+
+                    if (idx + 1 < queue.size) {
+                        delay(220L)
                     }
                 }
-
-                if (idx + 1 < queue.size) {
-                    delay(220L)
+            } finally {
+                if (anyFound) {
+                    adapter.updateEpgOnly(epgMap)
+                    updateOsdText()
                 }
-            }
-
-            if (foundSinceUiRefresh > 0) {
-                adapter.updateEpgOnly(epgMap)
-            }
-            if (anyCacheMutation) {
-                scheduleSaveEpgYearsCache(600L)
+                if (anyCacheMutation) {
+                    scheduleSaveEpgYearsCache(600L)
+                }
             }
         }
     }
