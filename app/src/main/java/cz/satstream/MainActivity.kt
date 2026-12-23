@@ -155,6 +155,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val epgYearsLock = Any()
+    private val vlcLock = Any()
     private val epgYearBySlot = ConcurrentHashMap<String, CachedYearEntry>()
     private val epgYearByTitle = ConcurrentHashMap<String, CachedYearEntry>()
     private val epgYearMisses = ConcurrentHashMap<String, Long>()
@@ -269,6 +270,10 @@ class MainActivity : AppCompatActivity() {
 
     private val hideOsdRunnable = Runnable {
         osdPanel.visibility = View.GONE
+    }
+
+    private val channelSwitchDebounceRunnable = Runnable {
+        playCurrentChannel()
     }
 
     private val sideInactivityRunnable = Runnable {
@@ -839,7 +844,13 @@ class MainActivity : AppCompatActivity() {
         }
         osdBottomRow.addView(osdNextList, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         osdBottomRow.addView(osdYearText)
-        osdPanel.addView(osdBottomRow)
+        osdPanel.addView(
+            osdBottomRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
 
         val osdParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1636,11 +1647,13 @@ class MainActivity : AppCompatActivity() {
         epgChannelAdapter.setActiveIndex(currentChannelIndex)
         showOsd()
 
-        // Cancel all competing OpenWebif EPG requests (including bouquet EPG) so zap is never blocked
+        // Cancel pending debounce and competing background jobs so zap is never blocked
+        uiHandler.removeCallbacks(channelSwitchDebounceRunnable)
         bouquetEpgJob?.cancel()
         channelEpgJob?.cancel()
         sideEpgJob?.cancel()
         focusedEpgJob?.cancel()
+        tmdbLookupJob?.cancel()
         streamWatchdogJob?.cancel()
         playJob?.cancel()
 
@@ -1649,18 +1662,22 @@ class MainActivity : AppCompatActivity() {
                 showStatus("Přepínám na ${channel.name}...")
             }
 
-            // Stop previous stream off the UI thread so Enigma2 releases the tuner cleanly
+            // Stop previous stream off the UI thread under vlcLock so UI never blocks
             withContext(Dispatchers.IO) {
-                try {
-                    mediaPlayer.stop()
-                } catch (_: Exception) {
+                synchronized(vlcLock) {
+                    try {
+                        mediaPlayer.stop()
+                    } catch (_: Exception) {
+                    }
                 }
             }
+            if (!isActive) return@launch
 
             if (useZap && !skipZap) {
                 delay(80L)
                 var zapped = false
                 for (attempt in 1..3) {
+                    if (!isActive) return@launch
                     zapped = try {
                         withContext(Dispatchers.IO) {
                             EnigmaApi.zap(satIp, channel.sref)
@@ -1674,20 +1691,30 @@ class MainActivity : AppCompatActivity() {
                 delay(180L)
                 showStatus(null)
             }
+            if (!isActive) return@launch
 
             val url = EnigmaApi.streamUrl(satIp, channel.sref)
-            val media = Media(libVLC, Uri.parse(url))
-            media.setHWDecoderEnabled(useHwDecoder, false)
-            if (!useHwDecoder) {
-                media.addOption(":avcodec-hw=none")
+            val hwDec = useHwDecoder
+            val cacheMs = streamCacheMs
+            withContext(Dispatchers.IO) {
+                synchronized(vlcLock) {
+                    try {
+                        val media = Media(libVLC, Uri.parse(url))
+                        media.setHWDecoderEnabled(hwDec, false)
+                        if (!hwDec) {
+                            media.addOption(":avcodec-hw=none")
+                        }
+                        media.addOption(":network-caching=$cacheMs")
+                        media.addOption(":live-caching=$cacheMs")
+                        media.addOption(":audio-language=$AUDIO_LANG_PREF")
+                        media.addOption(":clock-jitter=0")
+                        mediaPlayer.media = media
+                        media.release()
+                        mediaPlayer.play()
+                    } catch (_: Exception) {
+                    }
+                }
             }
-            media.addOption(":network-caching=$streamCacheMs")
-            media.addOption(":live-caching=$streamCacheMs")
-            media.addOption(":audio-language=$AUDIO_LANG_PREF")
-            media.addOption(":clock-jitter=0")
-            mediaPlayer.media = media
-            media.release()
-            mediaPlayer.play()
 
             // Background watchdog: if video stream does not start within 6s, restart OSCam and re-tune once
             if (useAutoRestartOscam && !isOscamRetry) {
@@ -1741,7 +1768,11 @@ class MainActivity : AppCompatActivity() {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         if (bouquet.channels.isEmpty()) return
         currentChannelIndex = (currentChannelIndex + delta + bouquet.channels.size) % bouquet.channels.size
-        playCurrentChannel()
+        adapter.setActiveIndex(currentChannelIndex)
+        epgChannelAdapter.setActiveIndex(currentChannelIndex)
+        showOsd()
+        uiHandler.removeCallbacks(channelSwitchDebounceRunnable)
+        uiHandler.postDelayed(channelSwitchDebounceRunnable, 350L)
     }
 
     private fun switchBouquet(
@@ -1920,7 +1951,8 @@ class MainActivity : AppCompatActivity() {
             osdNextList.text = sb.toString()
             osdNextList.visibility = View.VISIBLE
         } else {
-            osdNextList.visibility = View.GONE
+            osdNextList.text = ""
+            osdNextList.visibility = if (osdYearText.visibility == View.VISIBLE) View.INVISIBLE else View.GONE
         }
     }
 
@@ -1933,9 +1965,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.25"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.26"
         } catch (_: Exception) {
-            "2.25"
+            "2.26"
         }
     }
 
@@ -1949,7 +1981,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            36L
+            37L
         }
     }
 
@@ -2872,6 +2904,7 @@ class MainActivity : AppCompatActivity() {
         cancelSideInactivityTimer()
         detailScrollJob?.cancel()
         cancelOkLongPress()
+        uiHandler.removeCallbacks(channelSwitchDebounceRunnable)
         streamWatchdogJob?.cancel()
         playJob?.cancel()
         remoteMonitorJob?.cancel()
@@ -2898,6 +2931,7 @@ class MainActivity : AppCompatActivity() {
         tmdbLookupJob?.cancel()
         epgYearsSaveJob?.cancel()
         cancelOkLongPress()
+        uiHandler.removeCallbacks(channelSwitchDebounceRunnable)
         uiHandler.removeCallbacks(hideOsdRunnable)
         uiHandler.removeCallbacks(hideWarningRunnable)
         uiHandler.removeCallbacks(commitNumberRunnable)
