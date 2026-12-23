@@ -125,6 +125,7 @@ class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val uiHandler = Handler(Looper.getMainLooper())
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val maxValidYear: Int = maxOf(2027, Calendar.getInstance().get(Calendar.YEAR) + 1)
 
     private var playJob: Job? = null
     private var streamWatchdogJob: Job? = null
@@ -490,7 +491,7 @@ class MainActivity : AppCompatActivity() {
                 if (!sideInBouquetHeader) {
                     focusedSideIndex = index
                     if (useExtendedEpg) {
-                        updateSideEpgBox(index)
+                        scheduleSideEpgBoxUpdate(index, 100L)
                     }
                 }
             }
@@ -1091,11 +1092,14 @@ class MainActivity : AppCompatActivity() {
                 delay(200L)
                 try {
                     val detail = withContext(Dispatchers.IO) {
-                        EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 40)
+                        val d = EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 40)
+                        if (d.now != null || d.nextList.isNotEmpty()) {
+                            harvestYearsFromChannelEpg(channel.sref, d)
+                        }
+                        d
                     }
                     if (detail.now != null || detail.nextList.isNotEmpty()) {
                         epgMap[channel.sref] = detail
-                        harvestYearsFromChannelEpg(channel.sref, detail)
                         adapter.updateEpgOnly(epgMap)
                         epgChannelAdapter.updateEpgOnly(epgMap)
                         if (focusedSideIndex == index && sideOverlayContainer.visibility == View.VISIBLE) {
@@ -1240,11 +1244,14 @@ class MainActivity : AppCompatActivity() {
                 delay(150L)
                 try {
                     val detail = withContext(Dispatchers.IO) {
-                        EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 40)
+                        val d = EnigmaApi.fetchChannelEpg(satIp, channel.sref, maxNext = 40)
+                        if (d.now != null || d.nextList.isNotEmpty()) {
+                            harvestYearsFromChannelEpg(channel.sref, d)
+                        }
+                        d
                     }
                     if (detail.now != null || detail.nextList.isNotEmpty()) {
                         epgMap[channel.sref] = detail
-                        harvestYearsFromChannelEpg(channel.sref, detail)
                         if (focusedEpgIndex == index && epgOverlay.visibility == View.VISIBLE) {
                             renderEpgDetailList(detail)
                         }
@@ -1519,11 +1526,14 @@ class MainActivity : AppCompatActivity() {
             var cacheIsFresh = false
             if (!forceRefresh) {
                 val cached = withContext(Dispatchers.IO) {
-                    EnigmaApi.loadEpgCacheWithMeta(filesDir, satIp, targetBouquetSref, maxNext = 40)
+                    val res = EnigmaApi.loadEpgCacheWithMeta(filesDir, satIp, targetBouquetSref, maxNext = 40)
+                    if (res.data.isNotEmpty()) {
+                        harvestYearsFromEpgMap(res.data)
+                    }
+                    res
                 }
                 if (bouquets.getOrNull(currentBouquetIndex)?.sref != targetBouquetSref) return@launch
                 if (cached.data.isNotEmpty()) {
-                    harvestYearsFromEpgMap(cached.data)
                     if (epgMap.isEmpty()) {
                         epgMap = cached.data.toMutableMap()
                         applyEpgToUi()
@@ -1561,7 +1571,10 @@ class MainActivity : AppCompatActivity() {
                                 epgMap[sref] = qEpg
                             }
                         }
-                        harvestYearsFromEpgMap(epgMap)
+                        val snapshotForHarvest = HashMap(epgMap)
+                        scope.launch(Dispatchers.Default) {
+                            harvestYearsFromEpgMap(snapshotForHarvest)
+                        }
                         applyEpgToUi()
                         scheduleTmdbYearLookup(delayMs = TMDB_IDLE_DELAY_MS)
                     }
@@ -1586,12 +1599,12 @@ class MainActivity : AppCompatActivity() {
                     val data = EnigmaApi.fetchMultiEpg(satIp, targetBouquetSref, maxNext = 40)
                     if (data.isNotEmpty()) {
                         EnigmaApi.saveEpgCache(filesDir, satIp, targetBouquetSref, data)
+                        harvestYearsFromEpgMap(data)
                     }
                     data
                 }
                 if (bouquets.getOrNull(currentBouquetIndex)?.sref == targetBouquetSref && fresh.isNotEmpty()) {
                     epgMap = fresh.toMutableMap()
-                    harvestYearsFromEpgMap(fresh)
                     applyEpgToUi()
                     scheduleTmdbYearLookup(delayMs = TMDB_IDLE_DELAY_MS)
                     if (forceRefresh) {
@@ -1611,11 +1624,14 @@ class MainActivity : AppCompatActivity() {
         channelEpgJob = scope.launch {
             try {
                 val detailEpg = withContext(Dispatchers.IO) {
-                    EnigmaApi.fetchChannelEpg(satIp, channelRef, maxNext = 40)
+                    val d = EnigmaApi.fetchChannelEpg(satIp, channelRef, maxNext = 40)
+                    if (d.now != null || d.nextList.isNotEmpty()) {
+                        harvestYearsFromChannelEpg(channelRef, d)
+                    }
+                    d
                 }
                 if (detailEpg.now != null || detailEpg.nextList.isNotEmpty()) {
                     epgMap[channelRef] = detailEpg
-                    harvestYearsFromChannelEpg(channelRef, detailEpg)
                     adapter.updateEpgOnly(epgMap)
                     epgChannelAdapter.updateEpgOnly(epgMap)
                     updateOsdText()
@@ -1985,9 +2001,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.28"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.29"
         } catch (_: Exception) {
-            "2.28"
+            "2.29"
         }
     }
 
@@ -2001,7 +2017,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            39L
+            40L
         }
     }
 
@@ -2965,7 +2981,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun extractProductionYear(description: String): String? {
         if (description.isBlank()) return null
-        val maxYear = maxOf(2027, Calendar.getInstance().get(Calendar.YEAR) + 1)
+        val maxYear = maxValidYear
         val parenContents = PAREN_BLOCK_REGEX.findAll(description).map { it.groupValues[1].trim() }.toList()
         if (parenContents.isEmpty()) return null
 
@@ -3219,11 +3235,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleSaveEpgYearsCache(delayMs: Long = 500L) {
         epgYearsDirty = true
-        epgYearsSaveJob?.cancel()
-        epgYearsSaveJob = scope.launch {
-            delay(delayMs)
-            withContext(Dispatchers.IO) {
-                saveEpgYearsCacheToDisk()
+        uiHandler.post {
+            epgYearsSaveJob?.cancel()
+            epgYearsSaveJob = scope.launch {
+                delay(delayMs)
+                withContext(Dispatchers.IO) {
+                    saveEpgYearsCacheToDisk()
+                }
             }
         }
     }
@@ -3362,7 +3380,7 @@ class MainActivity : AppCompatActivity() {
             val results = JSONObject(body).optJSONArray("results")
                 ?: return TmdbLookupResult(TmdbStatus.NOT_FOUND)
 
-            val maxYear = maxOf(2027, Calendar.getInstance().get(Calendar.YEAR) + 1)
+            val maxYear = maxValidYear
             val foldedQuery = foldForCompare(queryText)
             val queryTokens = foldedQuery.split(" ").filter { it.length >= 3 }.toSet()
 
