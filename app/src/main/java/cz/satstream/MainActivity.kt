@@ -276,6 +276,19 @@ class MainActivity : AppCompatActivity() {
         playCurrentChannel()
     }
 
+    private var pendingSideEpgIndex: Int = -1
+    private val sideEpgUpdateDebounceRunnable = Runnable {
+        if (sideOverlayContainer.visibility == View.VISIBLE && useExtendedEpg && pendingSideEpgIndex >= 0) {
+            updateSideEpgBox(pendingSideEpgIndex)
+        }
+    }
+
+    private fun scheduleSideEpgBoxUpdate(index: Int, delayMs: Long = 100L) {
+        pendingSideEpgIndex = index
+        uiHandler.removeCallbacks(sideEpgUpdateDebounceRunnable)
+        uiHandler.postDelayed(sideEpgUpdateDebounceRunnable, delayMs)
+    }
+
     private val sideInactivityRunnable = Runnable {
         closeSideOverlay()
     }
@@ -1378,8 +1391,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 MediaPlayer.Event.TimeChanged -> {
-                    val hasVideoTrack = (mediaPlayer.videoTracks?.count { it.id != -1 } ?: 0) > 0
-                    if (!hasVideoTrack && event.timeChanged > 1000L) {
+                    // Never query mediaPlayer.videoTracks here; it locks native libVLC on the UI thread
+                    if (!streamVideoStarted && event.timeChanged > 1500L) {
                         streamVideoStarted = true
                     }
                 }
@@ -1649,6 +1662,7 @@ class MainActivity : AppCompatActivity() {
 
         // Cancel pending debounce and competing background jobs so zap is never blocked
         uiHandler.removeCallbacks(channelSwitchDebounceRunnable)
+        uiHandler.removeCallbacks(sideEpgUpdateDebounceRunnable)
         bouquetEpgJob?.cancel()
         channelEpgJob?.cancel()
         sideEpgJob?.cancel()
@@ -1772,6 +1786,7 @@ class MainActivity : AppCompatActivity() {
         epgChannelAdapter.setActiveIndex(currentChannelIndex)
         showOsd()
         uiHandler.removeCallbacks(channelSwitchDebounceRunnable)
+        uiHandler.removeCallbacks(sideEpgUpdateDebounceRunnable)
         uiHandler.postDelayed(channelSwitchDebounceRunnable, 350L)
     }
 
@@ -1867,7 +1882,7 @@ class MainActivity : AppCompatActivity() {
         focusedSideIndex = nextIdx
         focusInRecycler(recyclerView, nextIdx)
         if (useExtendedEpg) {
-            updateSideEpgBox(nextIdx)
+            scheduleSideEpgBoxUpdate(nextIdx, 100L)
         }
     }
 
@@ -1965,9 +1980,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.26"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.27"
         } catch (_: Exception) {
-            "2.26"
+            "2.27"
         }
     }
 
@@ -1981,7 +1996,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            37L
+            38L
         }
     }
 
@@ -2905,6 +2920,7 @@ class MainActivity : AppCompatActivity() {
         detailScrollJob?.cancel()
         cancelOkLongPress()
         uiHandler.removeCallbacks(channelSwitchDebounceRunnable)
+        uiHandler.removeCallbacks(sideEpgUpdateDebounceRunnable)
         streamWatchdogJob?.cancel()
         playJob?.cancel()
         remoteMonitorJob?.cancel()
@@ -2932,6 +2948,7 @@ class MainActivity : AppCompatActivity() {
         epgYearsSaveJob?.cancel()
         cancelOkLongPress()
         uiHandler.removeCallbacks(channelSwitchDebounceRunnable)
+        uiHandler.removeCallbacks(sideEpgUpdateDebounceRunnable)
         uiHandler.removeCallbacks(hideOsdRunnable)
         uiHandler.removeCallbacks(hideWarningRunnable)
         uiHandler.removeCallbacks(commitNumberRunnable)
