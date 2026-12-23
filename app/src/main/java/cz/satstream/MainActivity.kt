@@ -204,6 +204,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var osdNowTitle: TextView
     private lateinit var osdNowTime: TextView
     private lateinit var osdCurrentTime: TextView
+    private lateinit var osdYearText: TextView
     private lateinit var osdProgress: ProgressBar
     private lateinit var osdNextList: TextView
 
@@ -816,15 +817,29 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6))
         )
 
+        val osdBottomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setPadding(0, dp(8), 0, 0)
+        }
         osdNextList = TextView(this).apply {
             setTextColor(0xFFB0BEC5.toInt())
             textSize = 15f
-            setPadding(0, dp(8), 0, 0)
             setLineSpacing(dp(3).toFloat(), 1f)
             maxLines = 4
             ellipsize = TextUtils.TruncateAt.END
         }
-        osdPanel.addView(osdNextList)
+        osdYearText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            gravity = Gravity.END or Gravity.BOTTOM
+            setPadding(dp(16), 0, 0, 0)
+            maxLines = 1
+            visibility = View.GONE
+        }
+        osdBottomRow.addView(osdNextList, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        osdBottomRow.addView(osdYearText)
+        osdPanel.addView(osdBottomRow)
 
         val osdParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1876,11 +1891,21 @@ class MainActivity : AppCompatActivity() {
             val startStr = timeFmt.format(Date(now.beginSec * 1000L))
             val endStr = timeFmt.format(Date(now.endSec * 1000L))
             osdNowTime.text = "$startStr – $endStr"
+            val yearLabel = resolveProductionYear(channel.sref, now)
+            if (yearLabel != null) {
+                osdYearText.text = yearLabel
+                osdYearText.visibility = View.VISIBLE
+            } else {
+                osdYearText.text = ""
+                osdYearText.visibility = View.GONE
+            }
             osdProgress.progress = now.progress
             osdProgress.visibility = View.VISIBLE
         } else {
             osdNowTitle.text = "EPG není k dispozici"
             osdNowTime.text = ""
+            osdYearText.text = ""
+            osdYearText.visibility = View.GONE
             osdProgress.visibility = View.INVISIBLE
         }
 
@@ -1908,9 +1933,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.24"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.25"
         } catch (_: Exception) {
-            "2.24"
+            "2.25"
         }
     }
 
@@ -1924,7 +1949,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            35L
+            36L
         }
     }
 
