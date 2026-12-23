@@ -840,6 +840,7 @@ class MainActivity : AppCompatActivity() {
 
         val osdBottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false
             gravity = Gravity.BOTTOM
             setPadding(0, dp(8), 0, 0)
         }
@@ -859,7 +860,15 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         osdBottomRow.addView(osdNextList, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        osdBottomRow.addView(osdYearText)
+        osdBottomRow.addView(
+            osdYearText,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+            }
+        )
         osdPanel.addView(
             osdBottomRow,
             LinearLayout.LayoutParams(
@@ -2001,9 +2010,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.29"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.30"
         } catch (_: Exception) {
-            "2.29"
+            "2.30"
         }
     }
 
@@ -2017,7 +2026,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            40L
+            41L
         }
     }
 
