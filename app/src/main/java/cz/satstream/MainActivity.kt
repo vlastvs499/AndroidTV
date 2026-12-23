@@ -74,7 +74,7 @@ class MainActivity : AppCompatActivity() {
         private const val STREAM_START_TIMEOUT_MS = 6000L
         private const val OSCAM_RESTART_COOLDOWN_MS = 30_000L
         private const val EPG_CACHE_TTL_MS = 20L * 60L * 60L * 1000L
-        private const val SIDE_INACTIVITY_MS = 25_000L
+        private const val SIDE_INACTIVITY_MS = 45_000L
         private const val KEY_DEFAULT_IP = "default_sat_ip"
         private const val IP_MAREK = "192.168.1.110"
         private const val IP_MARCI = "192.168.1.130"
@@ -1817,9 +1817,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.20"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.21"
         } catch (_: Exception) {
-            "2.20"
+            "2.21"
         }
     }
 
@@ -1833,7 +1833,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            31L
+            32L
         }
     }
 
