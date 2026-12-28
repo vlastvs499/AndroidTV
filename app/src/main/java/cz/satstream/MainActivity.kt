@@ -77,6 +77,9 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_TUNE_ORIGINAL_ON_BOX_SWITCH = "tune_original_on_box_switch"
         private const val KEY_AUTO_RESTART_OSCAM = "auto_restart_oscam"
         private const val STREAM_START_TIMEOUT_MS = 6000L
+        private const val APP_RESTART_AFTER_OSCAM_TIMEOUT_MS = 8000L
+        private const val KEY_APP_RESTARTED_ONCE = "app_restarted_once_for_stream"
+        private const val KEY_RESTART_SAT_IP = "restart_sat_ip"
         private const val OSCAM_RESTART_COOLDOWN_MS = 30_000L
         private const val EPG_CACHE_TTL_MS = 20L * 60L * 60L * 1000L
         private const val SIDE_INACTIVITY_MS = 45_000L
@@ -238,6 +241,8 @@ class MainActivity : AppCompatActivity() {
     private var streamVideoStarted: Boolean = false
     private var lastOscamRestartTimeMs: Long = 0L
     private var lastOscamRestartIp: String = ""
+    @Volatile
+    private var appRestartedOnce: Boolean = false
     private var bouquets: List<Bouquet> = emptyList()
     private var currentBouquetIndex: Int = 0
     private var currentChannelIndex: Int = 0
@@ -352,7 +357,14 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        satIp = prefs.getString(KEY_DEFAULT_IP, DEFAULT_IP) ?: DEFAULT_IP
+        val restartIp = prefs.getString(KEY_RESTART_SAT_IP, null)?.trim()
+        satIp = if (!restartIp.isNullOrEmpty()) {
+            prefs.edit().remove(KEY_RESTART_SAT_IP).apply()
+            restartIp
+        } else {
+            prefs.getString(KEY_DEFAULT_IP, DEFAULT_IP) ?: DEFAULT_IP
+        }
+        appRestartedOnce = prefs.getBoolean(KEY_APP_RESTARTED_ONCE, false)
         useZap = prefs.getBoolean(KEY_ZAP, true)
         useHwDecoder = prefs.getBoolean(KEY_HW_DEC, false)
         streamCacheMs = prefs.getInt(KEY_STREAM_CACHE_MS, DEFAULT_STREAM_CACHE_MS)
@@ -1405,18 +1417,48 @@ class MainActivity : AppCompatActivity() {
             when (event.type) {
                 MediaPlayer.Event.Vout -> {
                     if (event.voutCount > 0) {
-                        streamVideoStarted = true
+                        markStreamStarted()
                     }
                 }
                 MediaPlayer.Event.TimeChanged -> {
                     // Never query mediaPlayer.videoTracks here; it locks native libVLC on the UI thread
                     if (!streamVideoStarted && event.timeChanged > 1500L) {
-                        streamVideoStarted = true
+                        markStreamStarted()
                     }
                 }
             }
         }
         mediaPlayer.attachViews(videoLayout, null, false, false)
+    }
+
+    private fun markStreamStarted() {
+        streamVideoStarted = true
+        if (appRestartedOnce) {
+            appRestartedOnce = false
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_APP_RESTARTED_ONCE, false)
+                .apply()
+        }
+    }
+
+    private fun restartAppProcess() {
+        try {
+            if (epgYearsDirty) {
+                saveEpgYearsCacheToDisk()
+            }
+            val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+                ?: Intent(this, MainActivity::class.java)
+            launchIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
+            startActivity(launchIntent)
+            finishAffinity()
+            android.os.Process.killProcess(android.os.Process.myPid())
+        } catch (_: Exception) {
+            recreate()
+        }
     }
 
     private fun reinitVlc() {
@@ -1790,6 +1832,28 @@ class MainActivity : AppCompatActivity() {
                         isOscamRetry = true
                     )
                 }
+            } else if (useAutoRestartOscam && isOscamRetry && !appRestartedOnce) {
+                val watchedSref = channel.sref
+                val watchedIp = satIp
+                streamWatchdogJob = scope.launch {
+                    delay(APP_RESTART_AFTER_OSCAM_TIMEOUT_MS)
+                    if (!isActive || streamVideoStarted) return@launch
+                    if (currentPlayingSref != watchedSref || satIp != watchedIp) return@launch
+
+                    appRestartedOnce = true
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_APP_RESTARTED_ONCE, true)
+                        .putString(KEY_RESTART_SAT_IP, watchedIp)
+                        .commit()
+
+                    showStatus("Stream nenajel ani po restartu OSCam – restartuji aplikaci...")
+                    delay(400L)
+                    if (!isActive || streamVideoStarted || currentPlayingSref != watchedSref || satIp != watchedIp) {
+                        showStatus(null)
+                        return@launch
+                    }
+                    restartAppProcess()
+                }
             }
 
             // Resume background Now/Next EPG for all channels 2s after stream starts if any are missing
@@ -2010,9 +2074,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.30"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.31"
         } catch (_: Exception) {
-            "2.30"
+            "2.31"
         }
     }
 
@@ -2026,7 +2090,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            41L
+            42L
         }
     }
 
