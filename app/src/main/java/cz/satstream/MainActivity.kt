@@ -92,7 +92,7 @@ class MainActivity : AppCompatActivity() {
         private const val AUDIO_LANG_PREF = "ces,cze,cs,slk,slo,sk"
         private const val OK_LONG_PRESS_MS = 550L
         private const val OSD_DOUBLE_OK_WINDOW_MS = 3000L
-        private const val OSD_DETAIL_TIMEOUT_MS = 15_000L
+        private const val OSD_DETAIL_TIMEOUT_MS = 35_000L
         private val PAREN_BLOCK_REGEX = Regex("\\(([^()]{1,60})\\)")
         private val EXACT_YEAR_REGEX = Regex("^(19\\d{2}|20\\d{2})$")
         private val YEAR_TOKEN_REGEX = Regex("(?<![0-9])(19\\d{2}|20\\d{2})(?![0-9])")
@@ -210,6 +210,7 @@ class MainActivity : AppCompatActivity() {
     // Bottom OSD Info Bar
     private lateinit var osdPanel: LinearLayout
     private lateinit var osdDetailPanel: LinearLayout
+    private lateinit var osdDetailChannel: TextView
     private lateinit var osdDetailTitle: TextView
     private lateinit var osdDetailScroll: ScrollView
     private lateinit var osdDetailText: TextView
@@ -582,9 +583,9 @@ class MainActivity : AppCompatActivity() {
         }
         sideEpgScroll.addView(
             sideEpgListContainer,
-            ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
             )
         )
         sideEpgPanel.addView(
@@ -915,71 +916,6 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        osdDetailPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(0xF00D1117.toInt())
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), 0xFF37474F.toInt())
-            }
-            setPadding(dp(24), dp(18), dp(24), dp(18))
-            visibility = View.GONE
-        }
-
-        osdDetailTitle = TextView(this).apply {
-            setTextColor(0xFFFFD54F.toInt())
-            textSize = 21f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, 0, dp(10))
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        osdDetailPanel.addView(osdDetailTitle)
-
-        osdDetailScroll = ScrollView(this).apply {
-            isFocusable = false
-            isVerticalScrollBarEnabled = true
-        }
-        osdDetailText = TextView(this).apply {
-            setTextColor(0xFFE0E6ED.toInt())
-            textSize = 18f
-            setLineSpacing(dp(4).toFloat(), 1f)
-        }
-        osdDetailScroll.addView(
-            osdDetailText,
-            ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
-        osdDetailPanel.addView(
-            osdDetailScroll,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(240)
-            )
-        )
-
-        val osdContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        osdContainer.addView(
-            osdDetailPanel,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(10)
-            }
-        )
-        osdContainer.addView(
-            osdPanel,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-
         val osdParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -987,7 +923,86 @@ class MainActivity : AppCompatActivity() {
         ).apply {
             setMargins(dp(40), 0, dp(40), dp(24))
         }
-        root.addView(osdContainer, osdParams)
+        root.addView(osdPanel, osdParams)
+
+        // Fullscreen Show Detail Overlay (Second OK within 3s)
+        osdDetailPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xF50B0F14.toInt())
+            setPadding(dp(48), dp(36), dp(48), dp(30))
+            visibility = View.GONE
+        }
+
+        osdDetailChannel = TextView(this).apply {
+            setTextColor(0xFF64B5F6.toInt())
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        osdDetailPanel.addView(osdDetailChannel)
+
+        osdDetailTitle = TextView(this).apply {
+            setTextColor(0xFFFFD54F.toInt())
+            textSize = 26f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(14))
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        osdDetailPanel.addView(osdDetailTitle)
+
+        val osdDetailDivider = View(this).apply {
+            setBackgroundColor(0xFF263238.toInt())
+        }
+        osdDetailPanel.addView(
+            osdDetailDivider,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                bottomMargin = dp(16)
+            }
+        )
+
+        osdDetailScroll = ScrollView(this).apply {
+            isFocusable = false
+            isVerticalScrollBarEnabled = true
+        }
+        osdDetailText = TextView(this).apply {
+            setTextColor(0xFFE0E6ED.toInt())
+            textSize = 20f
+            setLineSpacing(dp(5).toFloat(), 1f)
+        }
+        osdDetailScroll.addView(
+            osdDetailText,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        osdDetailPanel.addView(
+            osdDetailScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+
+        val osdDetailHint = TextView(this).apply {
+            text = "Exit / Zpět / OK zavřít  •  automaticky zmizí za 35 s"
+            setTextColor(0xFF90A4AE.toInt())
+            textSize = 13f
+            setPadding(0, dp(14), 0, 0)
+        }
+        osdDetailPanel.addView(osdDetailHint)
+
+        root.addView(
+            osdDetailPanel,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
 
         // 4) Top-right numeric channel input badge
         numberInputText = TextView(this).apply {
@@ -1196,9 +1211,9 @@ class MainActivity : AppCompatActivity() {
         sideEpgSelectedIndex = 0
         renderSideEpgList(epgMap[channel.sref])
 
-        // Fetch full channel EPG if missing or only populated with quick Now/Next (fewer than 2 next shows)
+        // Fetch full channel EPG if missing or fewer than 9 upcoming shows (we display 10 shows total)
         val existing = epgMap[channel.sref]
-        if (existing == null || existing.nextList.size < 2) {
+        if (existing == null || existing.nextList.size < 9) {
             sideEpgJob?.cancel()
             sideEpgJob = scope.launch {
                 delay(200L)
@@ -1796,6 +1811,9 @@ class MainActivity : AppCompatActivity() {
                     adapter.updateEpgOnly(epgMap)
                     epgChannelAdapter.updateEpgOnly(epgMap)
                     updateOsdText()
+                    if (osdDetailPanel.visibility == View.VISIBLE) {
+                        updateOsdDetailText()
+                    }
                 }
             } catch (_: Exception) {
                 // Non-fatal
@@ -2175,6 +2193,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isOsdOrDetailVisible(): Boolean {
+        return osdPanel.visibility == View.VISIBLE || osdDetailPanel.visibility == View.VISIBLE
+    }
+
     private fun hideOsd() {
         uiHandler.removeCallbacks(hideOsdRunnable)
         osdDetailScrollJob?.cancel()
@@ -2196,6 +2218,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateOsdDetailText() {
         val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
         val channel = bouquet.channels.getOrNull(currentChannelIndex) ?: return
+        osdDetailChannel.text = "${currentChannelIndex + 1}. ${channel.name}   •   ${satLabel(satIp)}"
         val now = epgMap[channel.sref]?.now
         if (now != null) {
             val startStr = timeFmt.format(Date(now.beginSec * 1000L))
@@ -2209,20 +2232,25 @@ class MainActivity : AppCompatActivity() {
                 "Podrobný popis pořadu není v EPG k dispozici."
             }
         } else {
-            osdDetailTitle.text = "${currentChannelIndex + 1}. ${channel.name}"
-            osdDetailText.text = "EPG není k dispozici."
+            osdDetailTitle.text = "EPG není k dispozici"
+            osdDetailText.text = "Podrobný popis pořadu není v EPG k dispozici."
         }
     }
 
     private fun showOsdWithDetail() {
         osdDetailScrollJob?.cancel()
-        updateOsdText()
         updateOsdDetailText()
-        osdPanel.visibility = View.VISIBLE
+        // Hide bottom infobar and show fullscreen detail overlay
+        osdPanel.visibility = View.GONE
         osdDetailPanel.visibility = View.VISIBLE
         osdDetailScroll.scrollTo(0, 0)
         uiHandler.removeCallbacks(hideOsdRunnable)
         uiHandler.postDelayed(hideOsdRunnable, OSD_DETAIL_TIMEOUT_MS)
+
+        val ch = bouquets.getOrNull(currentBouquetIndex)?.channels?.getOrNull(currentChannelIndex)
+        if (ch != null && epgMap[ch.sref]?.now?.description.isNullOrBlank()) {
+            refreshCurrentChannelEpg(ch.sref)
+        }
 
         osdDetailScrollJob = scope.launch {
             delay(500L)
@@ -2244,9 +2272,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.32"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.33"
         } catch (_: Exception) {
-            "2.32"
+            "2.33"
         }
     }
 
@@ -2260,7 +2288,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            43L
+            44L
         }
     }
 
@@ -2871,10 +2899,10 @@ class MainActivity : AppCompatActivity() {
                     epgOverlay.visibility != View.VISIBLE &&
                     numberBuffer.isEmpty()
                 ) {
-                    if (osdPanel.visibility == View.VISIBLE) {
-                        if (osdDetailPanel.visibility != View.VISIBLE &&
-                            System.currentTimeMillis() - osdShownAtMs <= OSD_DOUBLE_OK_WINDOW_MS
-                        ) {
+                    if (osdDetailPanel.visibility == View.VISIBLE) {
+                        hideOsd()
+                    } else if (osdPanel.visibility == View.VISIBLE) {
+                        if (System.currentTimeMillis() - osdShownAtMs <= OSD_DOUBLE_OK_WINDOW_MS) {
                             showOsdWithDetail()
                         } else {
                             hideOsd()
@@ -2916,7 +2944,7 @@ class MainActivity : AppCompatActivity() {
                 numberBuffer.clear()
                 numberInputText.visibility = View.GONE
             }
-            osdPanel.visibility == View.VISIBLE -> {
+            isOsdOrDetailVisible() -> {
                 hideOsd()
             }
             else -> {
@@ -2993,8 +3021,11 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        // P+ acts as Exit / Step one level up without ever closing the app
-        if (keyCode == KeyEvent.KEYCODE_PAGE_UP || keyCode == KeyEvent.KEYCODE_CHANNEL_UP) {
+        // P+ / Escape acts as Exit / Step one level up without ever closing the app
+        if (keyCode == KeyEvent.KEYCODE_PAGE_UP ||
+            keyCode == KeyEvent.KEYCODE_CHANNEL_UP ||
+            keyCode == KeyEvent.KEYCODE_ESCAPE
+        ) {
             handleStepBackWithoutExit()
             return true
         }
@@ -3132,7 +3163,7 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             KeyEvent.KEYCODE_INFO -> {
-                if (osdPanel.visibility == View.VISIBLE) {
+                if (isOsdOrDetailVisible()) {
                     hideOsd()
                 } else {
                     val chRef = bouquets.getOrNull(currentBouquetIndex)
@@ -3165,7 +3196,7 @@ class MainActivity : AppCompatActivity() {
                     numberBuffer.clear()
                     numberInputText.visibility = View.GONE
                     true
-                } else if (osdPanel.visibility == View.VISIBLE) {
+                } else if (isOsdOrDetailVisible()) {
                     hideOsd()
                     true
                 } else {
