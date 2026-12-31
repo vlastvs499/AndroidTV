@@ -91,6 +91,8 @@ class MainActivity : AppCompatActivity() {
         private const val DEFAULT_STREAM_CACHE_MS = 200
         private const val AUDIO_LANG_PREF = "ces,cze,cs,slk,slo,sk"
         private const val OK_LONG_PRESS_MS = 550L
+        private const val OSD_DOUBLE_OK_WINDOW_MS = 3000L
+        private const val OSD_DETAIL_TIMEOUT_MS = 15_000L
         private val PAREN_BLOCK_REGEX = Regex("\\(([^()]{1,60})\\)")
         private val EXACT_YEAR_REGEX = Regex("^(19\\d{2}|20\\d{2})$")
         private val YEAR_TOKEN_REGEX = Regex("(?<![0-9])(19\\d{2}|20\\d{2})(?![0-9])")
@@ -184,6 +186,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sideRightColumn: LinearLayout
     private lateinit var sideEpgPanel: LinearLayout
     private lateinit var sideEpgTitle: TextView
+    private lateinit var sideEpgScroll: ScrollView
     private lateinit var sideEpgListContainer: LinearLayout
     private lateinit var sideDetailPanel: LinearLayout
     private lateinit var sideDetailTitle: TextView
@@ -206,6 +209,12 @@ class MainActivity : AppCompatActivity() {
 
     // Bottom OSD Info Bar
     private lateinit var osdPanel: LinearLayout
+    private lateinit var osdDetailPanel: LinearLayout
+    private lateinit var osdDetailTitle: TextView
+    private lateinit var osdDetailScroll: ScrollView
+    private lateinit var osdDetailText: TextView
+    private var osdDetailScrollJob: Job? = null
+    private var osdShownAtMs: Long = 0L
     private lateinit var osdChannelName: TextView
     private lateinit var osdSatInfo: TextView
     private lateinit var osdNowTitle: TextView
@@ -277,7 +286,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val hideOsdRunnable = Runnable {
-        osdPanel.visibility = View.GONE
+        hideOsd()
     }
 
     private val channelSwitchDebounceRunnable = Runnable {
@@ -564,10 +573,27 @@ class MainActivity : AppCompatActivity() {
         }
         sideEpgPanel.addView(sideEpgTitle)
 
+        sideEpgScroll = ScrollView(this).apply {
+            isFocusable = false
+            isVerticalScrollBarEnabled = true
+        }
         sideEpgListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        sideEpgPanel.addView(sideEpgListContainer)
+        sideEpgScroll.addView(
+            sideEpgListContainer,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        sideEpgPanel.addView(
+            sideEpgScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(220)
+            )
+        )
 
         sideRightColumn.addView(
             sideEpgPanel,
@@ -889,6 +915,71 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
+        osdDetailPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(0xF00D1117.toInt())
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), 0xFF37474F.toInt())
+            }
+            setPadding(dp(24), dp(18), dp(24), dp(18))
+            visibility = View.GONE
+        }
+
+        osdDetailTitle = TextView(this).apply {
+            setTextColor(0xFFFFD54F.toInt())
+            textSize = 21f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(10))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        osdDetailPanel.addView(osdDetailTitle)
+
+        osdDetailScroll = ScrollView(this).apply {
+            isFocusable = false
+            isVerticalScrollBarEnabled = true
+        }
+        osdDetailText = TextView(this).apply {
+            setTextColor(0xFFE0E6ED.toInt())
+            textSize = 18f
+            setLineSpacing(dp(4).toFloat(), 1f)
+        }
+        osdDetailScroll.addView(
+            osdDetailText,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        osdDetailPanel.addView(
+            osdDetailScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(240)
+            )
+        )
+
+        val osdContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        osdContainer.addView(
+            osdDetailPanel,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        )
+        osdContainer.addView(
+            osdPanel,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
         val osdParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -896,7 +987,7 @@ class MainActivity : AppCompatActivity() {
         ).apply {
             setMargins(dp(40), 0, dp(40), dp(24))
         }
-        root.addView(osdPanel, osdParams)
+        root.addView(osdContainer, osdParams)
 
         // 4) Top-right numeric channel input badge
         numberInputText = TextView(this).apply {
@@ -1138,7 +1229,8 @@ class MainActivity : AppCompatActivity() {
         sideEpgListContainer.removeAllViews()
         val combined = mutableListOf<EpgEvent>()
         if (chEpg?.now != null) combined.add(chEpg.now)
-        combined.addAll(chEpg?.nextList.orEmpty().take(5))
+        val maxNext = if (chEpg?.now != null) 9 else 10
+        combined.addAll(chEpg?.nextList.orEmpty().take(maxNext))
         sideEpgEvents = combined
 
         if (combined.isEmpty()) {
@@ -1206,6 +1298,24 @@ class MainActivity : AppCompatActivity() {
         }
 
         renderSideEpgDetail(combined.getOrNull(sideEpgSelectedIndex))
+        if (sideInEpgPane) {
+            val targetIdx = sideEpgSelectedIndex
+            sideEpgScroll.post {
+                val childIdx = targetIdx * 2
+                val targetView = sideEpgListContainer.getChildAt(childIdx) ?: return@post
+                val scrollY = sideEpgScroll.scrollY
+                val viewTop = targetView.top
+                val viewBottom = targetView.bottom
+                val viewportH = sideEpgScroll.height
+                if (viewTop < scrollY) {
+                    sideEpgScroll.scrollTo(0, viewTop)
+                } else if (viewBottom > scrollY + viewportH) {
+                    sideEpgScroll.scrollTo(0, (viewBottom - viewportH).coerceAtLeast(0))
+                }
+            }
+        } else {
+            sideEpgScroll.scrollTo(0, 0)
+        }
     }
 
     private fun renderSideEpgDetail(ev: EpgEvent?) {
@@ -1923,7 +2033,7 @@ class MainActivity : AppCompatActivity() {
             loadData()
             return
         }
-        osdPanel.visibility = View.GONE
+        hideOsd()
         epgOverlay.visibility = View.GONE
         sideInEpgPane = false
         setBouquetHeaderFocused(false)
@@ -1986,7 +2096,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         stopSideAutoScroll()
-        osdPanel.visibility = View.GONE
+        hideOsd()
         sideOverlayContainer.visibility = View.GONE
         epgOverlay.visibility = View.VISIBLE
         focusedEpgIndex = currentChannelIndex
@@ -2065,18 +2175,78 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun hideOsd() {
+        uiHandler.removeCallbacks(hideOsdRunnable)
+        osdDetailScrollJob?.cancel()
+        osdPanel.visibility = View.GONE
+        osdDetailPanel.visibility = View.GONE
+        osdShownAtMs = 0L
+    }
+
     private fun showOsd() {
+        osdDetailScrollJob?.cancel()
+        osdDetailPanel.visibility = View.GONE
         updateOsdText()
         osdPanel.visibility = View.VISIBLE
+        osdShownAtMs = System.currentTimeMillis()
         uiHandler.removeCallbacks(hideOsdRunnable)
         uiHandler.postDelayed(hideOsdRunnable, 6500L)
     }
 
+    private fun updateOsdDetailText() {
+        val bouquet = bouquets.getOrNull(currentBouquetIndex) ?: return
+        val channel = bouquet.channels.getOrNull(currentChannelIndex) ?: return
+        val now = epgMap[channel.sref]?.now
+        if (now != null) {
+            val startStr = timeFmt.format(Date(now.beginSec * 1000L))
+            val endStr = timeFmt.format(Date(now.endSec * 1000L))
+            val yearLabel = resolveProductionYear(channel.sref, now)
+            val yearSuffix = if (yearLabel != null) " $yearLabel" else ""
+            osdDetailTitle.text = "${now.title}$yearSuffix  ($startStr – $endStr)"
+            osdDetailText.text = if (now.description.isNotBlank()) {
+                now.description
+            } else {
+                "Podrobný popis pořadu není v EPG k dispozici."
+            }
+        } else {
+            osdDetailTitle.text = "${currentChannelIndex + 1}. ${channel.name}"
+            osdDetailText.text = "EPG není k dispozici."
+        }
+    }
+
+    private fun showOsdWithDetail() {
+        osdDetailScrollJob?.cancel()
+        updateOsdText()
+        updateOsdDetailText()
+        osdPanel.visibility = View.VISIBLE
+        osdDetailPanel.visibility = View.VISIBLE
+        osdDetailScroll.scrollTo(0, 0)
+        uiHandler.removeCallbacks(hideOsdRunnable)
+        uiHandler.postDelayed(hideOsdRunnable, OSD_DETAIL_TIMEOUT_MS)
+
+        osdDetailScrollJob = scope.launch {
+            delay(500L)
+            while (osdDetailPanel.visibility == View.VISIBLE) {
+                val maxScroll = osdDetailText.height - osdDetailScroll.height
+                if (maxScroll <= 4) break
+                delay(3000L)
+                var y = 0
+                while (y < maxScroll && osdDetailPanel.visibility == View.VISIBLE) {
+                    y = (y + 2).coerceAtMost(maxScroll)
+                    osdDetailScroll.scrollTo(0, y)
+                    delay(55L)
+                }
+                delay(3000L)
+                osdDetailScroll.scrollTo(0, 0)
+            }
+        }
+    }
+
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.31"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.32"
         } catch (_: Exception) {
-            "2.31"
+            "2.32"
         }
     }
 
@@ -2090,7 +2260,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            42L
+            43L
         }
     }
 
@@ -2265,7 +2435,7 @@ class MainActivity : AppCompatActivity() {
         epgMap = mutableMapOf()
         sideOverlayContainer.visibility = View.GONE
         epgOverlay.visibility = View.GONE
-        osdPanel.visibility = View.GONE
+        hideOsd()
         mediaPlayer.stop()
         loadData(
             preferredChannelSref = preferredChannelSref,
@@ -2702,7 +2872,13 @@ class MainActivity : AppCompatActivity() {
                     numberBuffer.isEmpty()
                 ) {
                     if (osdPanel.visibility == View.VISIBLE) {
-                        osdPanel.visibility = View.GONE
+                        if (osdDetailPanel.visibility != View.VISIBLE &&
+                            System.currentTimeMillis() - osdShownAtMs <= OSD_DOUBLE_OK_WINDOW_MS
+                        ) {
+                            showOsdWithDetail()
+                        } else {
+                            hideOsd()
+                        }
                     } else {
                         val chRef = bouquets.getOrNull(currentBouquetIndex)
                             ?.channels?.getOrNull(currentChannelIndex)?.sref
@@ -2741,7 +2917,7 @@ class MainActivity : AppCompatActivity() {
                 numberInputText.visibility = View.GONE
             }
             osdPanel.visibility == View.VISIBLE -> {
-                osdPanel.visibility = View.GONE
+                hideOsd()
             }
             else -> {
                 // Already at top-level playback: never exit the app
@@ -2957,7 +3133,7 @@ class MainActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_INFO -> {
                 if (osdPanel.visibility == View.VISIBLE) {
-                    osdPanel.visibility = View.GONE
+                    hideOsd()
                 } else {
                     val chRef = bouquets.getOrNull(currentBouquetIndex)
                         ?.channels?.getOrNull(currentChannelIndex)?.sref
@@ -2990,7 +3166,7 @@ class MainActivity : AppCompatActivity() {
                     numberInputText.visibility = View.GONE
                     true
                 } else if (osdPanel.visibility == View.VISIBLE) {
-                    osdPanel.visibility = View.GONE
+                    hideOsd()
                     true
                 } else {
                     val now = System.currentTimeMillis()
