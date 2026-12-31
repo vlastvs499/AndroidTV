@@ -214,7 +214,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var osdDetailTitle: TextView
     private lateinit var osdDetailScroll: ScrollView
     private lateinit var osdDetailText: TextView
+    private lateinit var osdDetailHint: TextView
     private var osdDetailScrollJob: Job? = null
+    private var osdDetailAutoScrollPaused: Boolean = false
     private var osdShownAtMs: Long = 0L
     private lateinit var osdChannelName: TextView
     private lateinit var osdSatInfo: TextView
@@ -988,8 +990,8 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        val osdDetailHint = TextView(this).apply {
-            text = "Exit / Zpět / OK zavřít  •  automaticky zmizí za 35 s"
+        osdDetailHint = TextView(this).apply {
+            text = "OK pauza rolování  •  ▲▼ ruční posun  •  Exit / Zpět zavřít"
             setTextColor(0xFF90A4AE.toInt())
             textSize = 13f
             setPadding(0, dp(14), 0, 0)
@@ -2200,6 +2202,7 @@ class MainActivity : AppCompatActivity() {
     private fun hideOsd() {
         uiHandler.removeCallbacks(hideOsdRunnable)
         osdDetailScrollJob?.cancel()
+        osdDetailAutoScrollPaused = false
         osdPanel.visibility = View.GONE
         osdDetailPanel.visibility = View.GONE
         osdShownAtMs = 0L
@@ -2237,6 +2240,76 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resetOsdDetailTimeout() {
+        uiHandler.removeCallbacks(hideOsdRunnable)
+        uiHandler.postDelayed(hideOsdRunnable, OSD_DETAIL_TIMEOUT_MS)
+    }
+
+    private fun updateOsdDetailHint() {
+        if (!::osdDetailHint.isInitialized) return
+        osdDetailHint.text = if (osdDetailAutoScrollPaused) {
+            "Rolování zastaveno (OK spustit)  •  ▲▼ ruční posun  •  Exit / Zpět zavřít"
+        } else {
+            "OK zastavit rolování  •  ▲▼ ruční posun  •  Exit / Zpět zavřít"
+        }
+    }
+
+    private fun stopOsdDetailAutoScroll() {
+        osdDetailAutoScrollPaused = true
+        osdDetailScrollJob?.cancel()
+        updateOsdDetailHint()
+    }
+
+    private fun startOsdDetailAutoScroll(initialDelayMs: Long = 3000L) {
+        osdDetailAutoScrollPaused = false
+        updateOsdDetailHint()
+        osdDetailScrollJob?.cancel()
+        osdDetailScrollJob = scope.launch {
+            delay(initialDelayMs)
+            while (osdDetailPanel.visibility == View.VISIBLE && !osdDetailAutoScrollPaused) {
+                val maxScroll = osdDetailText.height - osdDetailScroll.height
+                if (maxScroll <= 4) break
+                var y = osdDetailScroll.scrollY.coerceIn(0, maxScroll)
+                if (y >= maxScroll) {
+                    osdDetailScroll.scrollTo(0, 0)
+                    delay(3000L)
+                    if (osdDetailPanel.visibility != View.VISIBLE || osdDetailAutoScrollPaused) break
+                    y = 0
+                }
+                while (y < maxScroll && osdDetailPanel.visibility == View.VISIBLE && !osdDetailAutoScrollPaused) {
+                    y = (y + 2).coerceAtMost(maxScroll)
+                    osdDetailScroll.scrollTo(0, y)
+                    delay(55L)
+                }
+                if (osdDetailPanel.visibility == View.VISIBLE && !osdDetailAutoScrollPaused) {
+                    delay(3000L)
+                    if (osdDetailPanel.visibility == View.VISIBLE && !osdDetailAutoScrollPaused) {
+                        osdDetailScroll.scrollTo(0, 0)
+                        delay(3000L)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun toggleOsdDetailAutoScroll() {
+        resetOsdDetailTimeout()
+        if (osdDetailAutoScrollPaused) {
+            startOsdDetailAutoScroll(initialDelayMs = 250L)
+        } else {
+            stopOsdDetailAutoScroll()
+        }
+    }
+
+    private fun scrollOsdDetailByPage(direction: Int) {
+        stopOsdDetailAutoScroll()
+        resetOsdDetailTimeout()
+        val maxScroll = (osdDetailText.height - osdDetailScroll.height).coerceAtLeast(0)
+        val pageStep = (osdDetailScroll.height - dp(20)).coerceAtLeast(dp(80))
+        val targetY = (osdDetailScroll.scrollY + direction * pageStep).coerceIn(0, maxScroll)
+        osdDetailScroll.smoothScrollTo(0, targetY)
+    }
+
     private fun showOsdWithDetail() {
         osdDetailScrollJob?.cancel()
         updateOsdDetailText()
@@ -2244,37 +2317,21 @@ class MainActivity : AppCompatActivity() {
         osdPanel.visibility = View.GONE
         osdDetailPanel.visibility = View.VISIBLE
         osdDetailScroll.scrollTo(0, 0)
-        uiHandler.removeCallbacks(hideOsdRunnable)
-        uiHandler.postDelayed(hideOsdRunnable, OSD_DETAIL_TIMEOUT_MS)
+        resetOsdDetailTimeout()
 
         val ch = bouquets.getOrNull(currentBouquetIndex)?.channels?.getOrNull(currentChannelIndex)
         if (ch != null && epgMap[ch.sref]?.now?.description.isNullOrBlank()) {
             refreshCurrentChannelEpg(ch.sref)
         }
 
-        osdDetailScrollJob = scope.launch {
-            delay(500L)
-            while (osdDetailPanel.visibility == View.VISIBLE) {
-                val maxScroll = osdDetailText.height - osdDetailScroll.height
-                if (maxScroll <= 4) break
-                delay(3000L)
-                var y = 0
-                while (y < maxScroll && osdDetailPanel.visibility == View.VISIBLE) {
-                    y = (y + 2).coerceAtMost(maxScroll)
-                    osdDetailScroll.scrollTo(0, y)
-                    delay(55L)
-                }
-                delay(3000L)
-                osdDetailScroll.scrollTo(0, 0)
-            }
-        }
+        startOsdDetailAutoScroll(initialDelayMs = 3000L)
     }
 
     private fun getCurrentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.33"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.34"
         } catch (_: Exception) {
-            "2.33"
+            "2.34"
         }
     }
 
@@ -2288,7 +2345,7 @@ class MainActivity : AppCompatActivity() {
                 info.versionCode.toLong()
             }
         } catch (_: Exception) {
-            44L
+            45L
         }
     }
 
@@ -2900,7 +2957,7 @@ class MainActivity : AppCompatActivity() {
                     numberBuffer.isEmpty()
                 ) {
                     if (osdDetailPanel.visibility == View.VISIBLE) {
-                        hideOsd()
+                        toggleOsdDetailAutoScroll()
                     } else if (osdPanel.visibility == View.VISIBLE) {
                         if (System.currentTimeMillis() - osdShownAtMs <= OSD_DOUBLE_OK_WINDOW_MS) {
                             showOsdWithDetail()
@@ -3173,8 +3230,18 @@ class MainActivity : AppCompatActivity() {
                 }
                 true
             }
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
-                if (event == null || event.repeatCount == 0) {
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                if (osdDetailPanel.visibility == View.VISIBLE) {
+                    scrollOsdDetailByPage(-1)
+                } else if (event == null || event.repeatCount == 0) {
+                    openChannelList()
+                }
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (osdDetailPanel.visibility == View.VISIBLE) {
+                    scrollOsdDetailByPage(1)
+                } else if (event == null || event.repeatCount == 0) {
                     openChannelList()
                 }
                 true
